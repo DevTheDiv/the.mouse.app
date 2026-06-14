@@ -13,6 +13,21 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('app.themouse');
 }
 
+/* ── single instance lock ──────────────────────────────────────── */
+let isSecondaryInstance = false;
+if (!app.requestSingleInstanceLock()) {
+  isSecondaryInstance = true;
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
 /* ── constants ─────────────────────────────────────────────────── */
 const isDev   = !app.isPackaged;
 const APP_DIR = isDev
@@ -1192,6 +1207,7 @@ function refreshShortcuts() {
 
 /* ── app lifecycle ─────────────────────────────────────────────── */
 app.whenReady().then(async () => {
+  if (isSecondaryInstance) return;
   migrateSettings();
   ensureProfilesStore();
   syncActiveProfileToRuntime();
