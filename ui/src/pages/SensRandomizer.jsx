@@ -1,27 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Box, Typography, Paper, Divider, Slider, Switch, 
+  Box, Typography, Paper, Divider, Slider, Switch,
   TextField, Alert, Snackbar, CircularProgress, ToggleButton, ToggleButtonGroup,
 } from '@mui/material';
 import { useSettings } from '../context/SettingsContext';
 import ModulePresetManager from '../components/ModulePresetManager';
-
-function SliderRow({ label, hint, value, onChange, min, max, step, marks }) {
-  return (
-    <Box sx={{ mb: 3 }}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
-        <Box>
-          <Typography variant="body2" sx={{ fontWeight: 500 }}>{label}</Typography>
-          {hint && <Typography variant="caption" color="text.secondary">{hint}</Typography>}
-        </Box>
-        <Typography variant="body2" color="primary.main" sx={{ fontWeight: 700, minWidth: 40, textAlign: 'right' }}>
-          {value}
-        </Typography>
-      </Box>
-      <Slider value={value} onChange={(_, v) => onChange(v)} min={min} max={max} step={step} marks={marks} color="primary" />
-    </Box>
-  );
-}
+import SliderRow from '../components/SliderRow';
 
 export default function SensRandomizer() {
   const { settings: s, updateSetting: set, loading: settingsLoading } = useSettings();
@@ -80,7 +64,7 @@ export default function SensRandomizer() {
       </Paper>
 
       {/* Curve settings */}
-      <Paper sx={{ p: 3, mb: 3, opacity: s.Randomizer_Enabled ? 1 : 0.45, transition: 'opacity 0.2s' }}>
+      <Paper sx={{ p: 3, mb: 3, opacity: s.Randomizer_Enabled ? 1 : 0.5, transition: 'opacity 0.2s' }}>
         <Typography variant="h6" sx={{ mb: 2.5 }}>Sensitivity Curve</Typography>
 
         <Box sx={{ mb: 2.5 }}>
@@ -91,6 +75,7 @@ export default function SensRandomizer() {
             onChange={(_, v) => { if (v !== null) set('Smooth', v === 'smooth'); }}
             size="small"
             color="primary"
+            disabled={!s.Randomizer_Enabled}
           >
             <ToggleButton value="smooth">Smooth</ToggleButton>
             <ToggleButton value="step">Step</ToggleButton>
@@ -118,6 +103,7 @@ export default function SensRandomizer() {
             value={[s.Min_Sensitivity, s.Max_Sensitivity]}
             onChange={(_, v) => { set('Min_Sensitivity', v[0]); set('Max_Sensitivity', v[1]); }}
             min={0.1} max={5} step={0.05} color="primary" disableSwap
+            disabled={!s.Randomizer_Enabled}
           />
         </Box>
 
@@ -127,6 +113,7 @@ export default function SensRandomizer() {
           value={s.Spread}
           onChange={(v) => set('Spread', v)}
           min={0.01} max={1} step={0.01}
+          disabled={!s.Randomizer_Enabled}
         />
 
         {s.Smooth ? (
@@ -144,6 +131,7 @@ export default function SensRandomizer() {
               { value: 4, label: 'V.High' },
               { value: 5, label: 'Max' },
             ]}
+            disabled={!s.Randomizer_Enabled}
           />
         ) : (
           <Box sx={{ mb: 1 }}>
@@ -153,7 +141,8 @@ export default function SensRandomizer() {
             </Typography>
             <TextField type="number" value={s.Timestep}
               onChange={(e) => set('Timestep', Math.max(1, parseInt(e.target.value) || 1))}
-              sx={{ width: 120 }} inputProps={{ min: 1, max: 120 }} />
+              sx={{ width: 120 }} inputProps={{ min: 1, max: 120 }}
+              disabled={!s.Randomizer_Enabled} />
           </Box>
         )}
       </Paper>
@@ -163,6 +152,7 @@ export default function SensRandomizer() {
         title="Custom Presets"
         captureData={capturePreset}
         onApplyPreset={applyPreset}
+        disabled={!s.Randomizer_Enabled}
       />
 
       <Snackbar open={!!snack} autoHideDuration={5000} onClose={() => setSnack(null)} anchorOrigin={{ vertical: 'top', horizontal: 'center' }}>

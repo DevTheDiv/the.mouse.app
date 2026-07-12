@@ -1,25 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Box, Typography, Paper, Button, Slider, Switch, CircularProgress, IconButton } from '@mui/material';
+import { Box, Typography, Paper, Button, Switch, CircularProgress, IconButton } from '@mui/material';
 import { Link, LinkOff } from '@mui/icons-material';
 import { useSettings } from '../context/SettingsContext';
 import ModulePresetManager from '../components/ModulePresetManager';
-
-function SliderRow({ label, hint, value, onChange, min, max, step, disabled }) {
-  return (
-    <Box sx={{ mb: 3, opacity: disabled ? 0.5 : 1 }}>
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
-        <Box>
-          <Typography variant="body2" sx={{ fontWeight: 500 }}>{label}</Typography>
-          {hint && <Typography variant="caption" color="text.secondary">{hint}</Typography>}
-        </Box>
-        <Typography variant="body2" color="primary.main" sx={{ fontWeight: 700, minWidth: 40, textAlign: 'right' }}>
-          {value.toFixed(2)}
-        </Typography>
-      </Box>
-      <Slider value={value} onChange={(_, v) => onChange(v)} min={min} max={max} step={step} color="primary" disabled={disabled} />
-    </Box>
-  );
-}
+import SliderRow from '../components/SliderRow';
 
 const PRESETS = [
   { label: '1:1 (even)',  x: 1,    y: 1      },
@@ -95,7 +79,7 @@ export default function Sensitivity() {
         />
       </Paper>
 
-      <Paper sx={{ p: 3, mb: 3, opacity: s.XY_Enabled ? 1 : 0.45, transition: 'opacity 0.2s', position: 'relative' }}>
+      <Paper sx={{ p: 3, mb: 3, opacity: s.XY_Enabled ? 1 : 0.5, transition: 'opacity 0.2s', position: 'relative' }}>
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', mb: 0.5 }}>
           <Typography variant="h6">Axis Multipliers</Typography>
           <IconButton 
@@ -117,6 +101,7 @@ export default function Sensitivity() {
           value={s.X_Sensitivity}
           onChange={handleXChange}
           min={0.1} max={3} step={0.01}
+          format={(v) => v.toFixed(2)}
           disabled={!s.XY_Enabled}
         />
         
@@ -159,7 +144,7 @@ export default function Sensitivity() {
       </Paper>
 
       {!locked && (
-        <Paper sx={{ p: 3, mb: 3, opacity: s.XY_Enabled ? 1 : 0.45, transition: 'opacity 0.2s' }}>
+        <Paper sx={{ p: 3, mb: 3, opacity: s.XY_Enabled ? 1 : 0.5, transition: 'opacity 0.2s' }}>
           <Typography variant="h6" sx={{ mb: 1 }}>Ratio Presets</Typography>
           <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2 }}>
             Common aspect ratio corrections
@@ -183,6 +168,7 @@ export default function Sensitivity() {
         title="Custom Presets"
         captureData={capturePreset}
         onApplyPreset={applyPreset}
+        disabled={!s.XY_Enabled}
       />
     </Box>
   );

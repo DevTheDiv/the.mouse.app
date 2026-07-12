@@ -162,45 +162,22 @@ export default function Dashboard() {
           <Typography variant="caption" sx={{ width: '100%', mb: 1.5, color: 'text.disabled', textTransform: 'uppercase', letterSpacing: 2, fontWeight: 700, fontSize: '0.7rem' }}>
             Active Modules
           </Typography>
-          <Chip
-            size="small"
-            variant={tools.randomizer ? 'filled' : 'outlined'}
-            color={tools.randomizer ? 'primary' : 'default'}
-            label="Randomizer"
-            sx={{ 
-              fontSize: '0.7rem', height: 24, px: 1,
-              opacity: tools.randomizer ? 1 : 0.4,
-              fontWeight: 600
-            }}
-          />
-          <Chip
-            size="small"
-            variant={tools.xy ? 'filled' : 'outlined'}
-            color={tools.xy ? 'primary' : 'default'}
-            label="X/Y Decoupling"
-            sx={{ fontSize: '0.7rem', height: 24, px: 1, opacity: tools.xy ? 1 : 0.4, fontWeight: 600 }}
-          />
-          <Chip
-            size="small"
-            variant={tools.accel ? 'filled' : 'outlined'}
-            color={tools.accel ? 'primary' : 'default'}
-            label="Accel Curve"
-            sx={{ fontSize: '0.7rem', height: 24, px: 1, opacity: tools.accel ? 1 : 0.4, fontWeight: 600 }}
-          />
-          <Chip
-            size="small"
-            variant={tools.angle ? 'filled' : 'outlined'}
-            color={tools.angle ? 'primary' : 'default'}
-            label="Angle"
-            sx={{ fontSize: '0.7rem', height: 24, px: 1, opacity: tools.angle ? 1 : 0.4, fontWeight: 600 }}
-          />
-          <Chip
-            size="small"
-            variant={tools.snap ? 'filled' : 'outlined'}
-            color={tools.snap ? 'primary' : 'default'}
-            label="Snap"
-            sx={{ fontSize: '0.7rem', height: 24, px: 1, opacity: tools.snap ? 1 : 0.4, fontWeight: 600 }}
-          />
+          {[
+            { key: 'randomizer', label: 'Randomizer' },
+            { key: 'xy',         label: 'X/Y Decoupling' },
+            { key: 'accel',      label: 'Accel Curve' },
+            { key: 'angle',      label: 'Angle' },
+            { key: 'snap',       label: 'Snap' },
+          ].map(({ key, label }) => (
+            <Chip
+              key={key}
+              size="small"
+              variant={tools[key] ? 'filled' : 'outlined'}
+              color={tools[key] ? 'primary' : 'default'}
+              label={label}
+              sx={{ fontSize: '0.7rem', height: 24, px: 1, opacity: tools[key] ? 1 : 0.4, fontWeight: 600 }}
+            />
+          ))}
         </Box>
       </Box>
 

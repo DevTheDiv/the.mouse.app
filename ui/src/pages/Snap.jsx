@@ -33,10 +33,10 @@ export default function Snap() {
             {s.Snap_Enabled ? 'Enabled — axis snapping active' : 'Disabled — raw movement angles'}
           </Typography>
         </Box>
-        <Switch 
-          checked={s.Snap_Enabled === '1' || s.Snap_Enabled === true} 
-          onChange={e => set('Snap_Enabled', e.target.checked)} 
-          color="primary" 
+        <Switch
+          checked={s.Snap_Enabled}
+          onChange={e => set('Snap_Enabled', e.target.checked)}
+          color="primary"
         />
       </Paper>
 
@@ -87,6 +87,7 @@ export default function Snap() {
         title="Custom Presets"
         captureData={capturePreset}
         onApplyPreset={applyPreset}
+        disabled={!s.Snap_Enabled}
       />
     </Box>
   );

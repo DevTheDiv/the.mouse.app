@@ -2,13 +2,15 @@ import React, { useState, useEffect } from 'react';
 import {
   Box, Typography, Paper, Switch, FormControlLabel,
   Button, Alert, Snackbar, CircularProgress,
-  Chip, IconButton, Tooltip, TextField, Slider,
+  Chip, IconButton, Tooltip, TextField,
 } from '@mui/material';
 import {
   Download, DeleteOutline, CheckCircle, Error as ErrorIcon,
   Warning, Refresh,
 } from '@mui/icons-material';
 import { useSettings } from '../context/SettingsContext';
+import SliderRow from '../components/SliderRow';
+import HotkeyRow from '../components/HotkeyRow';
 
 const DRIVER_STATUS = {
   installed:       { color: 'success', label: 'Installed & Active',          Icon: CheckCircle },
@@ -226,107 +228,34 @@ export default function Settings() {
           System-wide shortcuts to control the application while it's in the background.
         </Typography>
 
-        {/* Start / Stop */}
-        <Box sx={{ mb: 4 }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Start / Stop Program</Typography>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-            <Box sx={{
-              px: 2.5, py: 1, borderRadius: 1, border: '1px solid',
-              borderColor: listening === 'startStop' ? 'primary.main' : 'rgba(255,255,255,0.15)',
-              bgcolor: listening === 'startStop' ? 'rgba(0,229,255,0.08)' : 'rgba(255,255,255,0.03)',
-              minWidth: 120, textAlign: 'center', cursor: 'default',
-            }}>
-              <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700 }}
-                color={listening === 'startStop' ? 'primary.main' : hotkeys.startStop ? 'text.primary' : 'text.disabled'}>
-                {listening === 'startStop' ? 'press keys…' : hotkeys.startStop || 'None'}
-              </Typography>
-            </Box>
-            <Button size="small" variant="outlined" onClick={() => setListening('startStop')} disabled={!!listening}>
-              {hotkeys.startStop ? 'Rebind' : 'Bind'}
-            </Button>
-            {hotkeys.startStop && (
-              <Button size="small" variant="outlined" color="error" onClick={() => clearHotkey('startStop')} disabled={!!listening}>
-                Clear
-              </Button>
-            )}
-          </Box>
-        </Box>
-
-        {/* Pause / Resume */}
-        <Box>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Pause / Resume Randomizer</Typography>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-            <Box sx={{
-              px: 2.5, py: 1, borderRadius: 1, border: '1px solid',
-              borderColor: listening === 'pause' ? 'primary.main' : 'rgba(255,255,255,0.15)',
-              bgcolor: listening === 'pause' ? 'rgba(0,229,255,0.08)' : 'rgba(255,255,255,0.03)',
-              minWidth: 120, textAlign: 'center', cursor: 'default',
-            }}>
-              <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700 }}
-                color={listening === 'pause' ? 'primary.main' : hotkeys.pause ? 'text.primary' : 'text.disabled'}>
-                {listening === 'pause' ? 'press keys…' : hotkeys.pause || 'None'}
-              </Typography>
-            </Box>
-            <Button size="small" variant="outlined" onClick={() => setListening('pause')} disabled={!!listening}>
-              {hotkeys.pause ? 'Rebind' : 'Bind'}
-            </Button>
-            {hotkeys.pause && (
-              <Button size="small" variant="outlined" color="error" onClick={() => clearHotkey('pause')} disabled={!!listening}>
-                Clear
-              </Button>
-            )}
-          </Box>
-        </Box>
-
-        <Box sx={{ mt: 4 }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Previous Profile</Typography>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-            <Box sx={{
-              px: 2.5, py: 1, borderRadius: 1, border: '1px solid',
-              borderColor: listening === 'profilePrev' ? 'primary.main' : 'rgba(255,255,255,0.15)',
-              bgcolor: listening === 'profilePrev' ? 'rgba(0,229,255,0.08)' : 'rgba(255,255,255,0.03)',
-              minWidth: 160, textAlign: 'center', cursor: 'default',
-            }}>
-              <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700 }}
-                color={listening === 'profilePrev' ? 'primary.main' : hotkeys.profilePrev ? 'text.primary' : 'text.disabled'}>
-                {listening === 'profilePrev' ? 'press keys…' : hotkeys.profilePrev || 'None'}
-              </Typography>
-            </Box>
-            <Button size="small" variant="outlined" onClick={() => setListening('profilePrev')} disabled={!!listening}>
-              {hotkeys.profilePrev ? 'Rebind' : 'Bind'}
-            </Button>
-            {hotkeys.profilePrev && (
-              <Button size="small" variant="outlined" color="error" onClick={() => clearHotkey('profilePrev')} disabled={!!listening}>
-                Clear
-              </Button>
-            )}
-          </Box>
-        </Box>
-
-        <Box sx={{ mt: 4 }}>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Next Profile</Typography>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-            <Box sx={{
-              px: 2.5, py: 1, borderRadius: 1, border: '1px solid',
-              borderColor: listening === 'profileNext' ? 'primary.main' : 'rgba(255,255,255,0.15)',
-              bgcolor: listening === 'profileNext' ? 'rgba(0,229,255,0.08)' : 'rgba(255,255,255,0.03)',
-              minWidth: 160, textAlign: 'center', cursor: 'default',
-            }}>
-              <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700 }}
-                color={listening === 'profileNext' ? 'primary.main' : hotkeys.profileNext ? 'text.primary' : 'text.disabled'}>
-                {listening === 'profileNext' ? 'press keys…' : hotkeys.profileNext || 'None'}
-              </Typography>
-            </Box>
-            <Button size="small" variant="outlined" onClick={() => setListening('profileNext')} disabled={!!listening}>
-              {hotkeys.profileNext ? 'Rebind' : 'Bind'}
-            </Button>
-            {hotkeys.profileNext && (
-              <Button size="small" variant="outlined" color="error" onClick={() => clearHotkey('profileNext')} disabled={!!listening}>
-                Clear
-              </Button>
-            )}
-          </Box>
-        </Box>
+        <HotkeyRow
+          label="Start / Stop Program"
+          value={hotkeys.startStop}
+          listening={listening === 'startStop'}
+          onBind={() => setListening('startStop')}
+          onClear={() => clearHotkey('startStop')}
+        />
+        <HotkeyRow
+          label="Pause / Resume Randomizer"
+          value={hotkeys.pause}
+          listening={listening === 'pause'}
+          onBind={() => setListening('pause')}
+          onClear={() => clearHotkey('pause')}
+        />
+        <HotkeyRow
+          label="Previous Profile"
+          value={hotkeys.profilePrev}
+          listening={listening === 'profilePrev'}
+          onBind={() => setListening('profilePrev')}
+          onClear={() => clearHotkey('profilePrev')}
+        />
+        <HotkeyRow
+          label="Next Profile"
+          value={hotkeys.profileNext}
+          listening={listening === 'profileNext'}
+          onBind={() => setListening('profileNext')}
+          onClear={() => clearHotkey('profileNext')}
+        />
 
         {listening && (
           <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 2 }}>
@@ -375,20 +304,14 @@ export default function Settings() {
           onChange={handleWinAccel}
         />
 
-        <Box sx={{ mt: 3, mb: 1 }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
-            <Box>
-              <Typography variant="body2" sx={{ fontWeight: 500 }}>Pointer Speed</Typography>
-              <Typography variant="caption" color="text.secondary">Base Windows mouse sensitivity (1-20)</Typography>
-            </Box>
-            <Typography variant="body2" color="primary.main" sx={{ fontWeight: 700 }}>{winSpeed}</Typography>
-          </Box>
-          <Slider
+        <Box sx={{ mt: 3 }}>
+          <SliderRow
+            label="Pointer Speed"
+            hint="Base Windows mouse sensitivity (1-20)"
             value={winSpeed}
-            onChange={(_, v) => handleWinSpeed(v)}
+            onChange={handleWinSpeed}
             min={1} max={20} step={1}
             marks={[ { value: 10, label: 'Default' } ]}
-            color="primary"
           />
         </Box>
       </Paper>

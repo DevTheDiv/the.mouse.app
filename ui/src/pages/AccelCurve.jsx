@@ -186,6 +186,12 @@ export default function AccelCurve() {
   const [liveSpeedY, setLiveSpeedY] = useState(null);
 
   const svgRef    = useRef(null);
+  const plotBoxRef = useRef(null);
+  const [plotMinH, setPlotMinH] = useState(200);
+  // Curve Editor card height tracks the window directly (not flex leftover space),
+  // so growing content below it (Custom Presets) can't squash the graph — the page
+  // scrolls instead, same as every other tab.
+  const [graphH, setGraphH] = useState(() => Math.max(360, window.innerHeight - 360));
   const nextId    = useRef(_uid);
   const bgDownPos = useRef(null);
   const panRef    = useRef(null);
@@ -197,6 +203,12 @@ export default function AccelCurve() {
 
   useEffect(() => { viewRef.current = view; }, [view]);
   useEffect(() => { msRef.current = maxSpeed; }, [maxSpeed]);
+
+  useEffect(() => {
+    const onResize = () => setGraphH(Math.max(360, window.innerHeight - 360));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   useEffect(() => {
     window.api.getAccelCurve()
@@ -298,6 +310,21 @@ export default function AccelCurve() {
     svg.addEventListener('wheel', onWheel, { passive: false });
     return () => svg.removeEventListener('wheel', onWheel);
   }, [loading]);
+
+  // Never let the plot get proportionally flatter than its native (SVG_W:SVG_H)
+  // aspect ratio — preserveAspectRatio="none" stretches the viewBox to fill
+  // whatever box shape flex layout gives it, so an unconstrained flat minHeight
+  // let wide/short windows squish the Y axis and degrade drag precision.
+  useEffect(() => {
+    const el = plotBoxRef.current;
+    if (!el) return;
+    const ratio = SVG_H / SVG_W;
+    const update = () => setPlotMinH(Math.max(200, el.clientWidth * ratio));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const resetView = useCallback(() => setView({ x0: 0, x1: msRef.current, y0: 0, y1: Y_VIEW_DEF }), []);
 
@@ -525,8 +552,8 @@ export default function AccelCurve() {
   const liveTrailY = trailYRef.current;
 
   return (
-    <Box sx={{ p: 3, height: '100%', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' }}>
-      <Paper sx={{ p: 2, mb: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+    <Box sx={{ p: 3 }}>
+      <Paper sx={{ p: 2, mb: 2, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <Box>
           <Typography variant="body1" sx={{ fontWeight: 600 }}>Acceleration Curve</Typography>
           <Typography variant="caption" color="text.secondary">
@@ -536,7 +563,7 @@ export default function AccelCurve() {
         <Switch checked={enabled} onChange={e => setEnabled(e.target.checked)} color="primary" />
       </Paper>
 
-      <Paper sx={{ p: 2, flex: 1, minHeight: 0, opacity: enabled ? 1 : 0.5, transition: 'opacity 0.2s', display: 'flex', flexDirection: 'column' }}>
+      <Paper sx={{ p: 2, mb: 2, height: graphH, flexShrink: 0, opacity: enabled ? 1 : 0.5, transition: 'opacity 0.2s', display: 'flex', flexDirection: 'column' }}>
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', mb: 1.5, flexWrap: 'wrap', gap: 1, flexShrink: 0 }}>
           <Box>
             <Typography variant="h6" sx={{ mb: 0.25 }}>Curve Editor</Typography>
@@ -583,7 +610,7 @@ export default function AccelCurve() {
           ))}
         </Box>
 
-        <Box sx={{ position: 'relative', flex: 1, width: '100%', bgcolor: 'rgba(0,0,0,0.4)', borderRadius: 1, border: '1px solid rgba(0,229,255,0.1)', overflow: 'hidden', minHeight: 200 }}>
+        <Box ref={plotBoxRef} sx={{ position: 'relative', flex: 1, width: '100%', bgcolor: 'rgba(0,0,0,0.4)', borderRadius: 1, border: '1px solid rgba(0,229,255,0.1)', overflow: 'hidden', minHeight: plotMinH }}>
           <svg ref={svgRef} style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', cursor, userSelect: 'none' }} viewBox={`0 0 ${SVG_W} ${SVG_H}`} preserveAspectRatio="none"
             onMouseDown={handleSvgMouseDown} onMouseMove={handleMouseMove} onMouseUp={endInteraction} onMouseLeave={handleMouseLeave}>
             <defs>

@@ -166,6 +166,7 @@ export default function AngleCorrection() {
         title="Custom Presets"
         captureData={capturePreset}
         onApplyPreset={applyPreset}
+        disabled={!s.Angle_Enabled}
       />
     </Box>
   );
