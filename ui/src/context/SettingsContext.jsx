@@ -38,6 +38,7 @@ export function SettingsProvider({ children }) {
         Angle_Value:          parseFloat(raw.Angle_Value)          || 0,
         Snap_Enabled:         raw.Snap_Enabled                     === '1',
         Snap_Threshold:       parseFloat(raw.Snap_Threshold)       || 20,
+        Input_Mode:           ['driver', 'hardware'].includes(raw.Input_Mode) ? raw.Input_Mode : 'auto',
       };
       setSettings(normalized);
       setOriginalSettings(JSON.stringify(normalized));
@@ -95,6 +96,7 @@ export function SettingsProvider({ children }) {
         Angle_Value:          String(settings.Angle_Value),
         Snap_Enabled:         settings.Snap_Enabled  ? '1' : '0',
         Snap_Threshold:       String(settings.Snap_Threshold),
+        Input_Mode:           settings.Input_Mode,
       };
       await window.api.saveSettings(toSave);
       await window.api.restartAppIfRunning();

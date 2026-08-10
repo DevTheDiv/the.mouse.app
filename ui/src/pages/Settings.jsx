@@ -3,10 +3,11 @@ import {
   Box, Typography, Paper, Switch, FormControlLabel,
   Button, Alert, Snackbar, CircularProgress,
   Chip, IconButton, Tooltip, TextField,
+  RadioGroup, Radio, FormControl,
 } from '@mui/material';
 import {
   Download, DeleteOutline, CheckCircle, Error as ErrorIcon,
-  Warning, Refresh,
+  Warning, Refresh, Usb, Memory,
 } from '@mui/icons-material';
 import { useSettings } from '../context/SettingsContext';
 import SliderRow from '../components/SliderRow';
@@ -46,15 +47,27 @@ export default function Settings() {
   const [updateInfo,   setUpdateInfo]   = useState(null);
   const [updateError,  setUpdateError]  = useState('');
   const [checkingUpd,  setCheckingUpd]  = useState(false);
+  const [middlemanConnected, setMiddlemanConnected] = useState(false);
+  const [effectiveMode, setEffectiveMode] = useState('driver');
 
   const refreshDriver = async () => setDriverStatus(await window.api.getDriverStatus());
+  const refreshStatus = async () => {
+    const st = await window.api.getStatus();
+    setAutoStart(!!st.autoStart);
+    setMiddlemanConnected(!!st.middlemanConnected);
+    setEffectiveMode(st.effectiveMode || 'driver');
+  };
 
   useEffect(() => {
     refreshDriver();
-    window.api.getStatus().then((st) => setAutoStart(!!st.autoStart));
+    refreshStatus();
     window.api.getWindowsAccel().then((enabled) => setWinAccel(enabled));
     window.api.getWindowsMouseSpeed().then((val) => setWinSpeed(val));
     checkForUpdates();
+    // Hardware connect/disconnect can happen anytime while this page is open —
+    // poll status at the same cadence mouse-middleman.cjs scans for the device.
+    const interval = setInterval(refreshStatus, 3000);
+    return () => clearInterval(interval);
   }, []);
 
   const checkForUpdates = async () => {
@@ -185,6 +198,59 @@ export default function Settings() {
 
   return (
     <Box sx={{ p: 3 }}>
+      {/* Input Method */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Typography variant="h6" sx={{ mb: 0.5 }}>Input Method</Typography>
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2 }}>
+          How mouse transforms get applied: the Interception driver (software, kernel-level) or
+          the RP2040 hardware middleman (a physical device that applies transforms itself — no
+          driver needed). Auto uses hardware when it's plugged in and identifies, otherwise falls
+          back to the driver.
+        </Typography>
+
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 2 }}>
+          {effectiveMode === 'hardware' ? <Usb color="success" fontSize="small" /> : <Memory color={middlemanConnected ? 'success' : 'disabled'} fontSize="small" />}
+          <Chip
+            size="small"
+            color={effectiveMode === 'hardware' ? 'success' : 'default'}
+            variant="outlined"
+            label={`Currently using: ${effectiveMode === 'hardware' ? 'RP2040 Hardware' : 'Interception Driver'}`}
+          />
+          <Chip
+            size="small"
+            color={middlemanConnected ? 'success' : 'default'}
+            variant={middlemanConnected ? 'filled' : 'outlined'}
+            label={middlemanConnected ? 'Hardware Detected' : 'Hardware Not Detected'}
+          />
+        </Box>
+
+        <FormControl>
+          <RadioGroup
+            value={settings.Input_Mode}
+            onChange={(e) => updateSetting('Input_Mode', e.target.value)}
+          >
+            <FormControlLabel value="auto" control={<Radio size="small" />} label={
+              <Box sx={{ ml: 0.5 }}>
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>Auto (recommended)</Typography>
+                <Typography variant="caption" color="text.secondary">Prefer hardware if detected, else use the driver</Typography>
+              </Box>
+            } />
+            <FormControlLabel value="hardware" control={<Radio size="small" />} label={
+              <Box sx={{ ml: 0.5 }}>
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>RP2040 Hardware</Typography>
+                <Typography variant="caption" color="text.secondary">Always use the hardware middleman, even if not currently detected</Typography>
+              </Box>
+            } />
+            <FormControlLabel value="driver" control={<Radio size="small" />} label={
+              <Box sx={{ ml: 0.5 }}>
+                <Typography variant="body2" sx={{ fontWeight: 500 }}>Interception Driver</Typography>
+                <Typography variant="caption" color="text.secondary">Always use the software driver, even if hardware is plugged in</Typography>
+              </Box>
+            } />
+          </RadioGroup>
+        </FormControl>
+      </Paper>
+
       {/* Driver */}
       <Paper sx={{ p: 3, mb: 3 }}>
         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2 }}>
@@ -202,7 +268,8 @@ export default function Settings() {
         </Box>
 
         <Alert severity="info" sx={{ mb: 2.5, fontSize: '0.8rem' }}>
-          Kernel-level mouse capture. Requires Secure Boot <strong>disabled</strong> and a reboot to activate.
+          Optional — only needed if you're not using the RP2040 hardware middleman. Kernel-level
+          mouse capture. Requires Secure Boot <strong>disabled</strong> and a reboot to activate.
         </Alert>
 
         <Box sx={{ display: 'flex', gap: 2, flexWrap: 'wrap' }}>

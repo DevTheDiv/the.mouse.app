@@ -1,6 +1,6 @@
 {
   "name": "themouse-app",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "TheMouse.app",
   "author": "DevTheDiv",
   "main": "electron.cjs",
@@ -20,12 +20,17 @@
     "directories": {
       "output": "../build"
     },
+    "npmRebuild": false,
     "files": [
       "dist/**/*",
       "electron.cjs",
       "preload.cjs",
+      "mouse-middleman.cjs",
       "assets/**/*",
       "build/icon.png"
+    ],
+    "asarUnpack": [
+      "**/*.node"
     ],
     "extraResources": [
       {
@@ -43,8 +48,18 @@
     "win": {
       "icon": "build/icon.png",
       "target": [
-        { "target": "nsis", "arch": ["x64"] },
-        { "target": "dir",  "arch": ["x64"] }
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
       ],
       "artifactName": "${productName} Setup ${version}.${ext}"
     },
@@ -73,6 +88,7 @@
     "@mui/material": "^6.4.8",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^7.1.5"
+    "react-router-dom": "^7.1.5",
+    "serialport": "^13.0.0"
   }
 }

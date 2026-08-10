@@ -2,17 +2,23 @@ import React, { useState, useEffect, useCallback } from 'react';
 import {
   Box, Typography, Button, Chip, Paper, Alert, Snackbar, CircularProgress,
 } from '@mui/material';
-import { PlayArrow, Stop } from '@mui/icons-material';
+import { PlayArrow, Stop, Usb } from '@mui/icons-material';
 
 export default function Dashboard() {
   const [status,       setStatus]       = useState('stopped');
   const [driverStatus, setDriverStatus] = useState('not_installed');
+  const [effectiveMode, setEffectiveMode] = useState('driver');
+  const [middlemanConnected, setMiddlemanConnected] = useState(false);
   const [tools,        setTools]        = useState({ randomizer: true, xy: true, accel: false, angle: false, snap: false });
   const [error,        setError]        = useState(null);
   const [loading,      setLoading]      = useState(false);
   const [liveSens,     setLiveSens]     = useState({ x: 1.0, y: 1.0, paused: false, randomizerEnabled: false, xyEnabled: false, accelEnabled: false, angleEnabled: false, snapEnabled: false });
 
   const isRunning = status === 'running';
+  const isHardwareMode = effectiveMode === 'hardware';
+  // Hardware mode: Start requires a device to push config to. Driver mode: Start requires the
+  // Interception driver installed & active. Either way, "can we actually apply transforms".
+  const canStart = isHardwareMode ? middlemanConnected : driverStatus === 'installed';
 
   const load = useCallback(async () => {
     try {
@@ -21,6 +27,8 @@ export default function Dashboard() {
       ]);
       setStatus(st.processStatus);
       setDriverStatus(st.driverStatus);
+      setEffectiveMode(st.effectiveMode || 'driver');
+      setMiddlemanConnected(!!st.middlemanConnected);
       setTools({
         randomizer: raw.Randomizer_Enabled === '1' || (raw.Randomizer_Enabled === undefined),
         xy:         raw.XY_Enabled === '1',
@@ -46,7 +54,10 @@ export default function Dashboard() {
         snap: d.snapEnabled
       });
     });
-    return () => { offStatus?.(); offError?.(); offProfileChanged?.(); offLive?.(); };
+    // Hardware connect/disconnect can happen anytime — poll status at the
+    // same cadence mouse-middleman.cjs scans for the device.
+    const interval = setInterval(load, 3000);
+    return () => { offStatus?.(); offError?.(); offProfileChanged?.(); offLive?.(); clearInterval(interval); };
   }, [load]);
 
   const handleStartStop = async () => {
@@ -91,7 +102,7 @@ export default function Dashboard() {
           {isRunning ? 'Active' : 'Inactive'}
         </Typography>
 
-        {isRunning && (
+        {isRunning && !isHardwareMode && (
           <Box sx={{ mb: 6, width: '100%' }}>
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 2, letterSpacing: 2, textTransform: 'uppercase', opacity: 0.7 }}>
               Live Multipliers
@@ -113,22 +124,28 @@ export default function Dashboard() {
           </Box>
         )}
 
+        {isRunning && isHardwareMode && (
+          <Box sx={{ mb: 6, width: '100%', display: 'flex', justifyContent: 'center' }}>
+            <Chip icon={<Usb />} color="success" variant="outlined" label="Transforms applied on-device" />
+          </Box>
+        )}
+
         <Box sx={{ mb: 6, display: 'inline-flex', flexDirection: 'column', alignItems: 'center' }}>
           <Button
             variant={isRunning ? 'outlined' : 'contained'}
             color={isRunning ? 'error' : 'primary'}
             size="large"
             onClick={handleStartStop}
-            disabled={loading || (!isRunning && driverStatus !== 'installed')}
+            disabled={loading || (!isRunning && !canStart)}
             startIcon={loading ? <CircularProgress size={20} color="inherit" /> : isRunning ? <Stop /> : <PlayArrow />}
-            sx={{ 
+            sx={{
               px: 8, py: 2, fontSize: '1.2rem', minWidth: 240, borderRadius: 3, mb: 2,
               fontWeight: 700,
-              boxShadow: !isRunning && driverStatus === 'installed' ? '0 8px 24px rgba(0,229,255,0.2)' : 'none',
+              boxShadow: !isRunning && canStart ? '0 8px 24px rgba(0,229,255,0.2)' : 'none',
               transition: 'all 0.3s ease',
               '&:hover': {
                 transform: 'translateY(-2px)',
-                boxShadow: !isRunning && driverStatus === 'installed' ? '0 12px 32px rgba(0,229,255,0.3)' : 'none',
+                boxShadow: !isRunning && canStart ? '0 12px 32px rgba(0,229,255,0.3)' : 'none',
               }
             }}
           >
@@ -136,19 +153,23 @@ export default function Dashboard() {
           </Button>
 
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-            <Box sx={{ 
-              width: 10, height: 10, borderRadius: '50%', 
-              bgcolor: driverStatus === 'installed' ? 'success.main' : 'error.main',
-              boxShadow: driverStatus === 'installed' ? '0 0 10px rgba(0,230,118,0.5)' : 'none'
+            <Box sx={{
+              width: 10, height: 10, borderRadius: '50%',
+              bgcolor: canStart ? 'success.main' : 'error.main',
+              boxShadow: canStart ? '0 0 10px rgba(0,230,118,0.5)' : 'none'
             }} />
             <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: 1, textTransform: 'uppercase' }}>
-              Driver {driverStatus === 'installed' ? 'Ready' : 'Missing'}
+              {isHardwareMode
+                ? `Hardware ${middlemanConnected ? 'Connected' : 'Not Detected'}`
+                : `Driver ${driverStatus === 'installed' ? 'Ready' : 'Missing'}`}
             </Typography>
           </Box>
-          
-          {driverStatus !== 'installed' && !isRunning && (
-            <Typography variant="caption" color="error.main" sx={{ mt: 1.5, display: 'block', maxWidth: 220, fontWeight: 500 }}>
-              Installation required in Settings
+
+          {!canStart && !isRunning && (
+            <Typography variant="caption" color="error.main" sx={{ mt: 1.5, display: 'block', maxWidth: 240, fontWeight: 500 }}>
+              {isHardwareMode
+                ? 'Plug in the RP2040 hardware, or switch to the driver in Settings'
+                : 'Installation required in Settings'}
             </Typography>
           )}
         </Box>

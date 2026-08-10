@@ -7,6 +7,7 @@ const fs    = require('fs');
 const zlib  = require('zlib');
 const https = require('https');
 const { spawn, execSync } = require('child_process');
+const mouseMiddleman = require('./mouse-middleman.cjs');
 
 app.name = 'TheMouse.app';
 if (process.platform === 'win32') {
@@ -491,6 +492,7 @@ function syncActiveProfileToRuntime() {
   if (!active) return false;
 
   writeSettings(active.settings || {});
+  mouseMiddleman.pushSettings(active.settings || {});
 
   try {
     if (active.accelCurve) {
@@ -501,6 +503,7 @@ function syncActiveProfileToRuntime() {
       if (fs.existsSync(curvePath)) fs.unlinkSync(curvePath);
       if (fs.existsSync(lutPath)) fs.unlinkSync(lutPath);
     }
+    mouseMiddleman.pushAccelCurve(active.accelCurve || null);
   } catch (e) {
     console.error('Failed to sync accel data for active profile', e);
   }
@@ -513,6 +516,7 @@ let tray          = null;
 let childProcess  = null;
 let processStatus = 'stopped';
 let startTime     = null;
+let runningMode   = null; // 'driver' | 'hardware' — whichever startApp() actually used, so stopApp() targets the same one even if getEffectiveMode() would resolve differently by then (e.g. hardware unplugged mid-run)
 
 /* ── minimal inline PNG generator (no external deps) ───────────── */
 function crc32(buf) {
@@ -671,6 +675,23 @@ function migrateSettings() {
   }
 }
 
+/* ── input mode (Interception driver vs RP2040 hardware) ─────────── */
+// Input_Mode: 'auto' (default) | 'driver' | 'hardware'. Auto prefers the
+// hardware middleman if one has identified over the CDC link, otherwise
+// falls back to the Interception driver — the driver is no longer a hard
+// requirement, just the default when no hardware is present.
+function getInputModeSetting() {
+  const store = ensureProfilesStore();
+  const raw = getActiveProfile(store)?.settings?.Input_Mode;
+  return raw === 'driver' || raw === 'hardware' ? raw : 'auto';
+}
+
+function getEffectiveMode() {
+  const pref = getInputModeSetting();
+  if (pref === 'driver' || pref === 'hardware') return pref;
+  return mouseMiddleman.isConnected() ? 'hardware' : 'driver';
+}
+
 /* ── driver status ─────────────────────────────────────────────── */
 function getDriverStatus() {
   const execOpts = { encoding: 'utf8', windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] };
@@ -735,13 +756,9 @@ function startApp(options = {}) {
   const { notify = true } = options;
   syncActiveProfileToRuntime();
 
-  if (childProcess) return;
-  if (!fs.existsSync(MAIN_EXE)) {
-    mainWindow?.webContents.send('app-error', `Executable not found:\n${MAIN_EXE}`);
-    return;
-  }
+  const mode = getEffectiveMode();
 
-  // Persist state to active profile and runtime projection
+  // Persist state to active profile and runtime projection (mode-agnostic)
   try {
     const store = ensureProfilesStore();
     const active = getActiveProfile(store);
@@ -752,6 +769,25 @@ function startApp(options = {}) {
       syncActiveProfileToRuntime();
     }
   } catch (e) { console.error('Failed to save running state', e); }
+
+  if (mode === 'hardware') {
+    if (processStatus === 'running') return;
+    runningMode = 'hardware';
+    mouseMiddleman.setActive(true);
+    processStatus = 'running';
+    startTime = Date.now();
+    mainWindow?.webContents.send('process-status', { status: 'running', startTime });
+    if (notify) showAppNotification('Engine Active', 'TheMouse hardware link is now active.');
+    updateTrayMenu();
+    return;
+  }
+
+  if (childProcess) return;
+  if (!fs.existsSync(MAIN_EXE)) {
+    mainWindow?.webContents.send('app-error', `Executable not found:\n${MAIN_EXE}`);
+    return;
+  }
+  runningMode = 'driver';
 
   // Kill any zombie instances first
   try {
@@ -788,12 +824,12 @@ function startApp(options = {}) {
   });
 
   childProcess.on('exit', () => {
-    childProcess = null; processStatus = 'stopped'; startTime = null;
+    childProcess = null; processStatus = 'stopped'; startTime = null; runningMode = null;
     mainWindow?.webContents.send('process-status', { status: 'stopped' });
     updateTrayMenu();
   });
   childProcess.on('error', (err) => {
-    childProcess = null; processStatus = 'stopped'; startTime = null;
+    childProcess = null; processStatus = 'stopped'; startTime = null; runningMode = null;
     mainWindow?.webContents.send('app-error', err.message);
     updateTrayMenu();
   });
@@ -804,9 +840,8 @@ function startApp(options = {}) {
 
 function stopApp(options = {}) {
   const { notify = true } = options;
-  if (!childProcess) return;
 
-  // Persist state to active profile and runtime projection
+  // Persist state to active profile and runtime projection (mode-agnostic)
   try {
     const store = ensureProfilesStore();
     const active = getActiveProfile(store);
@@ -817,6 +852,19 @@ function stopApp(options = {}) {
       syncActiveProfileToRuntime();
     }
   } catch (e) { console.error('Failed to save stopped state', e); }
+
+  if (runningMode === 'hardware') {
+    runningMode = null;
+    mouseMiddleman.setActive(false);
+    processStatus = 'stopped'; startTime = null;
+    mainWindow?.webContents.send('process-status', { status: 'stopped' });
+    if (notify) showAppNotification('Engine Inactive', 'TheMouse hardware link has stopped.');
+    updateTrayMenu();
+    return;
+  }
+
+  if (!childProcess) return;
+  runningMode = null;
 
   childProcess.kill();
   childProcess = null; processStatus = 'stopped'; startTime = null;
@@ -936,6 +984,9 @@ function setupIPC() {
     driverStatus: getDriverStatus(),
     autoStart: app.getLoginItemSettings().openAtLogin,
     activeProfileId: ensureProfilesStore().activeProfileId,
+    inputModeSetting: getInputModeSetting(),
+    effectiveMode: getEffectiveMode(),
+    middlemanConnected: mouseMiddleman.isConnected(),
   }));
 
   ipcMain.handle('start-app',  () => startApp());
@@ -1215,10 +1266,15 @@ app.whenReady().then(async () => {
   await createTray();
   setupIPC();
   refreshShortcuts();
+  mouseMiddleman.start();
 
-  // If app was running when last closed, resume it
-  const s = getActiveProfile(ensureProfilesStore())?.settings || readSettings();
-  if (s.Running === '1') startApp();
+  // If app was running when last closed, resume it. Delayed briefly so
+  // Input_Mode='auto' gets a fair chance to see the hardware identify
+  // over serial (a few hundred ms) before resolving to the driver by default.
+  setTimeout(() => {
+    const s = getActiveProfile(ensureProfilesStore())?.settings || readSettings();
+    if (s.Running === '1') startApp();
+  }, 1500);
 
   setTimeout(() => {
     checkForStartupUpdate();
