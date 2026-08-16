@@ -1081,6 +1081,7 @@ static void hid_task(void) {
   g_mouse.pending = false;
   critical_section_exit(&g_mouse_lock);
 
+  bool is_keepalive = false;
   if (!local.pending || local.raw_len == 0) {
     // Experimental pinned-rate keepalive (PROTO_CMD_SET_PIN_RATE): nothing
     // new from the physical mouse this tick, but if pinning is on and the
@@ -1095,6 +1096,7 @@ static void hid_task(void) {
       keepalive_due = (time_us_64() - g_last_hid_send_us) >= interval_us;
     }
     if (!keepalive_due) return;
+    is_keepalive = true;
   }
 
   // Relay the physical mouse's own most recent report verbatim — buttons,
@@ -1107,6 +1109,20 @@ static void hid_task(void) {
   uint8_t report_id = g_layout.has_report_id ? out_buf[0] : 0;
   uint8_t *payload = g_layout.has_report_id ? out_buf + 1 : out_buf;
   uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(local.raw_len - 1) : local.raw_len;
+
+  // Wheel/pan are raw relative deltas, not accumulators like X/Y — unlike
+  // accum_x/accum_y, local.raw's wheel/pan bytes are never zeroed after
+  // being consumed (see the "latest-wins snapshot" note above), so a
+  // keepalive re-relaying local.raw verbatim would otherwise repeat
+  // whatever delta the mouse's last real report happened to carry (e.g. a
+  // single scroll click) on every keepalive tick until the next real
+  // report overwrites it — Windows sees a runaway scroll instead of one
+  // click. Zero them explicitly for keepalive sends only; buttons are left
+  // alone since they're absolute/held state, correct to repeat as-is.
+  if (is_keepalive) {
+    if (hid_field_in_report(&g_layout.wheel, report_id)) hid_write_field(payload, payload_len, &g_layout.wheel, 0);
+    if (hid_field_in_report(&g_layout.pan, report_id)) hid_write_field(payload, payload_len, &g_layout.pan, 0);
+  }
 
   if (local.has_xy) {
     int32_t out_x, out_y;
