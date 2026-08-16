@@ -777,16 +777,22 @@ static void core1_main(void) {
 // mounted this boot (see tuh_hid_mount_cb) — only ever done once per boot,
 // and only from the mouse's own HID interface mount, not a sibling
 // macro/RGB interface.
+static volatile bool g_reconnect_needed = false;
 static volatile bool g_report_desc_captured = false;
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
   uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
-  if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+  mouse_layout_t temp_layout;
+  parse_mouse_report_descriptor(desc_report, desc_len, &temp_layout);
+  bool is_mouse = (itf_protocol == HID_ITF_PROTOCOL_MOUSE) ||
+                  (temp_layout.x.present && temp_layout.y.present);
+
+  if (is_mouse) {
     g_mouse_dev_addr = dev_addr;
     g_mouse_instance = instance;
     g_link_state = LINK_MOUNTED_MOUSE;
-    parse_mouse_report_descriptor(desc_report, desc_len, &g_layout);
+    g_layout = temp_layout;
     if (!g_report_desc_captured) {
       // Clone the real mouse's own HID report descriptor onto the device
       // side so reports can be relayed verbatim (see tuh_hid_report_received_cb/
@@ -800,6 +806,9 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
         mouse_layout_boot_fallback(&g_layout);
       }
       g_report_desc_captured = true;
+      if (tud_mounted()) {
+        g_reconnect_needed = true;
+      }
     }
   } else if (g_link_state != LINK_MOUNTED_MOUSE) {
     g_link_state = LINK_MOUNTED_OTHER;
@@ -807,12 +816,12 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
 
   uint16_t vid = 0, pid = 0;
   tuh_vid_pid_get(dev_addr, &vid, &pid);
-  dbg_printf("\r\n[mount] addr=%u inst=%u vid=%04x pid=%04x protocol=%u desc_len=%u\r\n",
-             dev_addr, instance, vid, pid, itf_protocol, desc_len);
+  dbg_printf("\r\n[mount] addr=%u inst=%u vid=%04x pid=%04x protocol=%u desc_len=%u is_mouse=%d\r\n",
+             dev_addr, instance, vid, pid, itf_protocol, desc_len, is_mouse);
   if (desc_report && desc_len > 0) {
     dbg_hex_dump(desc_report, desc_len);
   }
-  if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+  if (is_mouse) {
     dbg_log_layout(&g_layout);
   }
 
@@ -861,12 +870,18 @@ static rate_counter_t g_mouse_rate;
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *report, uint16_t len) {
   // Stop logging every raw report here (core1) to avoid contending with
   // core0's own CDC debug writes in hid_task().
-  if (tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_MOUSE && len > 0) {
+  if (dev_addr == g_mouse_dev_addr && instance == g_mouse_instance && len > 0) {
     rate_counter_tick(&g_mouse_rate, &g_mouse_poll_hz);
 
-    uint8_t this_report_id = g_layout.has_report_id ? report[0] : 0;
-    const uint8_t *payload = g_layout.has_report_id ? report + 1 : report;
-    uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(len - 1) : len;
+    uint8_t this_report_id = 0;
+    const uint8_t *payload = report;
+    uint16_t payload_len = len;
+
+    if (g_layout.has_report_id && len > 1) {
+      this_report_id = report[0];
+      payload = report + 1;
+      payload_len = (uint16_t)(len - 1);
+    }
 
     // Only reports that carry both X and Y drive the transform pipeline and
     // the accel-timing clock below — a wheel-only report on a split-report
@@ -1106,9 +1121,15 @@ static void hid_task(void) {
   // sending — see notes/usb-identity-passthrough.md.
   uint8_t out_buf[RAW_REPORT_MAX_LEN];
   memcpy(out_buf, local.raw, local.raw_len);
-  uint8_t report_id = g_layout.has_report_id ? out_buf[0] : 0;
-  uint8_t *payload = g_layout.has_report_id ? out_buf + 1 : out_buf;
-  uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(local.raw_len - 1) : local.raw_len;
+  uint8_t report_id = 0;
+  uint8_t *payload = out_buf;
+  uint16_t payload_len = local.raw_len;
+
+  if (g_layout.has_report_id && local.raw_len > 1) {
+    report_id = out_buf[0];
+    payload = out_buf + 1;
+    payload_len = (uint16_t)(local.raw_len - 1);
+  }
 
   // Wheel/pan are raw relative deltas, not accumulators like X/Y — unlike
   // accum_x/accum_y, local.raw's wheel/pan bytes are never zeroed after
@@ -1303,6 +1324,13 @@ int main(void) {
         (g_report_desc_captured || to_ms_since_boot(get_absolute_time()) - boot_ms >= 2000)) {
       tud_connect();
       connected = true;
+    }
+
+    if (g_reconnect_needed) {
+      g_reconnect_needed = false;
+      tud_disconnect();
+      sleep_ms(150);
+      tud_connect();
     }
   }
 }

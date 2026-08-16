@@ -15,7 +15,7 @@
 // fetch from the mouse with no timeout, which could leave the device never
 // enumerating to the PC at all if that fetch stalled).
 #define USB_VID 0xCafe
-#define USB_PID 0x4004
+#define USB_PID 0x4005
 #define USB_BCD 0x0200
 
 static tusb_desc_device_t desc_device = {
@@ -87,8 +87,8 @@ enum {
 static uint8_t desc_configuration[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
 
-    // boot-mouse compatible: itf_protocol = HID_ITF_PROTOCOL_MOUSE
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_MOUSE, sizeof(k_default_hid_report_desc), EPNUM_HID,
+    // full report protocol: itf_protocol = HID_ITF_PROTOCOL_NONE (no boot mouse clamp)
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE, sizeof(k_default_hid_report_desc), EPNUM_HID,
                         CFG_TUD_HID_EP_BUFSIZE, 1),
 
     // debug console
