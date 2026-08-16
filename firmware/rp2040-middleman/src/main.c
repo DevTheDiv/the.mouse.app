@@ -30,22 +30,41 @@
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
 
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+#include "max3421_board.h"
+#else
 #include "pio_usb.h"
+#endif
 #include "tusb.h"
 
 #include "protocol.h"
 #include "usb_descriptors.h"
 
-// buttons/accel_*_q8 are latched state (most recent value wins); x/y/wheel/pan
-// are deltas accumulated since hid_task() last consumed them (zeroed there),
-// since a mouse can split fields (e.g. wheel) across multiple physical
-// reports between two hid_task() ticks — see tuh_hid_report_received_cb().
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+// Public, lock-protected register access exposed by TinyUSB's MAX3421 hcd
+// (portable/analog/max3421/hcd_max3421.c) — safe to call alongside its own
+// internal SPI traffic, unlike a raw hand-rolled transfer. Used here purely
+// for bring-up visibility into HIRQ (0xC8): bit5 (0x20) is CONDET_IRQ, set
+// whenever the chip itself detects a device attach, independent of whether
+// our GPIO INT wire is actually delivering that news to the RP2040.
+extern uint8_t tuh_max3421_reg_read(uint8_t rhport, uint8_t reg, bool in_isr);
+#define MAX3421_HIRQ_ADDR 0xC8
+#endif
+
+// raw/raw_len is the most recent physical report verbatim (buttons, wheel,
+// pan, and anything we don't parse at all ride along untouched — only the
+// X/Y bit-field(s) get overwritten, in hid_task(), right before send).
+// accum_x/accum_y are the transformed X/Y delta accumulated since hid_task()
+// last consumed them (zeroed there), since a mouse can send multiple
+// physical reports between two hid_task() ticks; accel_*_q8 are latched
+// (most recent report that carried X/Y wins) — see tuh_hid_report_received_cb().
+#define RAW_REPORT_MAX_LEN 64 // matches CFG_TUH_HID_EPIN_BUFSIZE / CFG_TUD_HID_EP_BUFSIZE
 typedef struct {
-  uint8_t buttons;
-  int8_t x;
-  int8_t y;
-  int8_t wheel;
-  int8_t pan;
+  uint8_t raw[RAW_REPORT_MAX_LEN];
+  uint16_t raw_len;
+  bool has_xy; // whether `raw` (the latest report) itself carries an X/Y field
+  int32_t accum_x;
+  int32_t accum_y;
   int16_t accel_x_q8; // accel curve multiplier for this report, Q8.8 (256 = 1.0x)
   int16_t accel_y_q8;
   bool pending;
@@ -70,11 +89,56 @@ static uint8_t g_mouse_dev_addr = 0xFF;
 static uint8_t g_mouse_instance = 0xFF;
 
 //--------------------------------------------------------------------+
+// Live telemetry (PROTO_CMD_TELEMETRY — see protocol.h) — feeds the app's
+// live multiplier/accel-curve-trail UI and polling-rate readouts.
+// live_x/y_q8 and speed_x/y_mm_s are written on core1 (tuh_hid_report_received_cb),
+// mouse_poll_hz likewise; device_poll_hz is written on core0 (hid_task).
+// telemetry_task() (core0) reads all of them to build each push. Deliberately
+// unlocked, same rationale as the accel LUTs: a torn read just shows a
+// stale-by-one-tick number on a display, nothing else depends on these.
+static volatile int16_t g_live_x_q8 = 256;
+static volatile int16_t g_live_y_q8 = 256;
+static volatile float g_speed_x_mm_s = 0.0f;
+static volatile float g_speed_y_mm_s = 0.0f;
+static volatile uint16_t g_mouse_poll_hz = 0;
+static volatile uint16_t g_device_poll_hz = 0;
+
+// Rolls a report/event count into a Hz snapshot every ~1s — used for both
+// the physical mouse's incoming report rate (core1) and the PC-facing
+// outgoing report rate (core0). Each call site owns its own rate_counter_t
+// instance (not shared across cores), so no locking needed beyond the
+// volatile *out_hz write coarse-tolerance already noted above.
+typedef struct {
+  uint32_t count;
+  uint64_t window_start_us;
+} rate_counter_t;
+
+static void rate_counter_tick(rate_counter_t *rc, volatile uint16_t *out_hz) {
+  rc->count++;
+  uint64_t now_us = time_us_64();
+  if (rc->window_start_us == 0) {
+    rc->window_start_us = now_us;
+    return;
+  }
+  uint64_t elapsed_us = now_us - rc->window_start_us;
+  if (elapsed_us >= 1000000) {
+    *out_hz = (uint16_t)((uint64_t)rc->count * 1000000ULL / elapsed_us);
+    rc->count = 0;
+    rc->window_start_us = now_us;
+  }
+}
+
+//--------------------------------------------------------------------+
 // Debug console (CDC) — temporary, for inspecting the physical mouse's
 // actual HID report descriptor / raw reports since we don't yet know
 // its layout. Safe to call from either core; CDC writes here are for
 // bring-up only, not part of the eventual product firmware.
 //--------------------------------------------------------------------+
+
+// Defined below (proto_send_frame) — forward-declared so dbg_printf can wrap
+// its output in a proper PROTO_CMD_DEBUG_LOG frame instead of writing loose
+// unframed ASCII onto the same CDC stream the config-push protocol uses.
+static void proto_send_frame(uint8_t cmd, const uint8_t *payload, uint16_t len);
 
 static void dbg_printf(const char *fmt, ...) {
   char buf[256];
@@ -83,9 +147,8 @@ static void dbg_printf(const char *fmt, ...) {
   int n = vsnprintf(buf, sizeof(buf), fmt, args);
   va_end(args);
   if (n <= 0) return;
-  if (n > (int)sizeof(buf)) n = sizeof(buf);
-  tud_cdc_write(buf, (uint32_t)n);
-  tud_cdc_write_flush();
+  if (n > PROTO_MAX_PAYLOAD) n = PROTO_MAX_PAYLOAD; // frame payload cap, smaller than sizeof(buf)
+  proto_send_frame(PROTO_CMD_DEBUG_LOG, (const uint8_t *)buf, (uint16_t)n);
 }
 
 static void dbg_hex_dump(uint8_t const *data, uint16_t len) {
@@ -99,14 +162,21 @@ static void dbg_hex_dump(uint8_t const *data, uint16_t len) {
 //--------------------------------------------------------------------+
 // Config-push protocol (CDC control channel) — see protocol.h for the
 // wire format. Runs on core0, driven from the main loop alongside
-// hid_task()/led_task(). Binary frames share the CDC stream with the
-// ASCII dbg_printf() output above; the parser resyncs on any malformed
-// frame instead of assuming clean framing.
+// hid_task()/led_task(). dbg_printf() output above now rides this same
+// framed stream too (PROTO_CMD_DEBUG_LOG); the parser resyncs on any
+// malformed frame instead of assuming clean framing.
 //--------------------------------------------------------------------+
 
 // Start/Stop from the Dashboard. Defaults inactive (pure passthrough) —
 // see protocol.h. Read on both cores, gates the entire transform pipeline.
 static volatile bool g_active = false;
+
+// Experimental pinned polling rate (PROTO_CMD_SET_PIN_RATE) — see hid_task()'s
+// keepalive gate below. Independent of g_active: link cadence is a USB-level
+// property, not a transform-pipeline one, so pinning still applies while
+// stopped (a keepalive report carries zero delta either way, see hid_task()).
+static volatile bool g_pin_rate_enabled = false;
+static volatile uint16_t g_pin_rate_hz = 0;
 
 // Sensitivity ratios, Q8.8 fixed-point (256 == 1.0x). Defaults to unity
 // until a SET_XY_SENS frame arrives.
@@ -273,6 +343,21 @@ static void proto_handle_frame(uint8_t cmd, const uint8_t *payload, uint16_t len
       break;
     }
 
+    case PROTO_CMD_SET_PIN_RATE: {
+      if (len != 3) {
+        proto_send_nack(cmd, PROTO_NACK_BAD_LEN);
+        break;
+      }
+      g_pin_rate_enabled = payload[0] != 0;
+      uint16_t hz;
+      memcpy(&hz, &payload[1], sizeof(hz));
+      // 1000Hz is the real ceiling (see protocol.h) — clamp rather than trust
+      // the PC side to have already done so.
+      g_pin_rate_hz = hz > 1000 ? 1000 : hz;
+      proto_send_ack(cmd);
+      break;
+    }
+
     default:
       proto_send_nack(cmd, PROTO_NACK_UNKNOWN_CMD);
       break;
@@ -395,6 +480,24 @@ typedef struct {
   uint16_t report_count;
   uint8_t report_id;
 } hid_global_state_t;
+
+// Classic 3/5-byte boot-mouse layout (no report ID; buttons/x/y/wheel/pan
+// all 8-bit fields) — used both as parse_mouse_report_descriptor()'s
+// safety net below when a descriptor doesn't yield usable X/Y, and directly
+// by tuh_hid_mount_cb() when the real descriptor was parsed fine but didn't
+// fit in the device-side clone buffer (see usbd_set_hid_report_descriptor):
+// in that case the device is still presenting the default boot-mouse
+// descriptor to the PC, so the layout used to read/write reports here must
+// match that, not whatever the real (larger) descriptor actually describes.
+static void mouse_layout_boot_fallback(mouse_layout_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->has_report_id = false;
+  out->buttons = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 0,  .bit_size = 8, .is_signed = false};
+  out->x       = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 8,  .bit_size = 8, .is_signed = true};
+  out->y       = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 16, .bit_size = 8, .is_signed = true};
+  out->wheel   = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 24, .bit_size = 8, .is_signed = true};
+  out->pan     = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 32, .bit_size = 8, .is_signed = true};
+}
 
 // Parses a HID report descriptor (HID 1.11 §6.2.2) far enough to locate
 // buttons/X/Y/Wheel/Pan Input fields — Output/Feature items and Collection
@@ -546,13 +649,7 @@ static void parse_mouse_report_descriptor(const uint8_t *desc, uint16_t len, mou
   // to the classic 3/5-byte boot-mouse layout rather than going silent —
   // matches this firmware's previously-shipped, confirmed-working behavior.
   if (!out->x.present || !out->y.present) {
-    memset(out, 0, sizeof(*out));
-    out->has_report_id = false;
-    out->buttons = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 0,  .bit_size = 8, .is_signed = false};
-    out->x       = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 8,  .bit_size = 8, .is_signed = true};
-    out->y       = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 16, .bit_size = 8, .is_signed = true};
-    out->wheel   = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 24, .bit_size = 8, .is_signed = true};
-    out->pan     = (hid_field_t){.present = true, .report_id = 0, .bit_offset = 32, .bit_size = 8, .is_signed = true};
+    mouse_layout_boot_fallback(out);
   }
 }
 
@@ -581,6 +678,46 @@ static int32_t hid_extract_field(const uint8_t *payload, uint16_t payload_len, c
   return (int32_t)raw;
 }
 
+// Clamps v to whatever range f's actual bit_size/is_signed can represent —
+// e.g. ±127 for an 8-bit signed field, 0..1023 for a 10-bit unsigned one.
+// Generalizes the old hardcoded ±127 (int8) clamp now that fields can be
+// any width a real mouse's descriptor declares, not just the boot-mouse
+// assumption. A no-op (returns v unchanged) if f isn't a field we located.
+static int32_t clamp_to_field(int32_t v, const hid_field_t *f) {
+  if (!f->present || f->bit_size == 0 || f->bit_size >= 32) return v;
+  if (f->is_signed) {
+    int32_t max = (int32_t)((1u << (f->bit_size - 1)) - 1);
+    int32_t min = -max - 1;
+    if (v > max) v = max;
+    if (v < min) v = min;
+  } else {
+    int32_t max = (int32_t)((1u << f->bit_size) - 1);
+    if (v < 0) v = 0;
+    if (v > max) v = max;
+  }
+  return v;
+}
+
+// Writes bit_size bits of value into payload at bit_offset (LSB-first, per
+// HID bit packing) — the write-back counterpart to hid_extract_field(),
+// used to patch just the X/Y field(s) into an otherwise-untouched relayed
+// report. Clamps to the field's representable range first so the write
+// never bleeds into adjacent bits. No-op if the field would write past
+// payload_len, mirroring hid_extract_field()'s out-of-range behavior.
+static void hid_write_field(uint8_t *payload, uint16_t payload_len, const hid_field_t *f, int32_t value) {
+  if (f->bit_size == 0 || f->bit_size > 32) return;
+  uint32_t bit_end = (uint32_t)f->bit_offset + f->bit_size;
+  if ((bit_end + 7) / 8 > payload_len) return;
+
+  uint32_t raw = (uint32_t)clamp_to_field(value, f);
+  for (uint8_t i = 0; i < f->bit_size; i++) {
+    uint32_t bit_idx = f->bit_offset + i;
+    uint8_t mask = (uint8_t)(1u << (bit_idx % 8));
+    if ((raw >> i) & 1) payload[bit_idx / 8] |= mask;
+    else payload[bit_idx / 8] &= (uint8_t)~mask;
+  }
+}
+
 static void dbg_log_layout(const mouse_layout_t *l) {
   dbg_printf("[layout] report_id=%d btn(id=%d off=%u n=%u) x(id=%d off=%u sz=%u) y(id=%d off=%u sz=%u) "
              "wheel(id=%d off=%u sz=%u present=%d) pan(id=%d off=%u sz=%u present=%d)\r\n",
@@ -603,14 +740,44 @@ static void core1_main(void) {
   // which parse_mouse_report_descriptor() below knows how to read.
   tuh_hid_set_default_protocol(HID_PROTOCOL_REPORT);
 
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+  max3421_board_init();
+  // No raw pre-init SPI probing here anymore — it used unlocked, direct SPI
+  // access (bypassing tuh_max3421_reg_read()'s locking) for several seconds
+  // after boot, which overlapped with hid_task() on core0 already polling
+  // HIRQ via the *locked* path — two cores hitting the same SPI1 hardware
+  // unsynchronized wedged the bus and kept the native USB device from ever
+  // enumerating. The [status] line in hid_task() (core0) gives the same
+  // revision/HIRQ visibility safely, via the one locking mechanism both
+  // cores actually share.
+  tuh_init(1);
+#else
   pio_usb_configuration_t pio_cfg = PIO_USB_DEFAULT_CONFIG;
   tuh_configure(1, TUH_CFGID_RPI_PIO_USB_CONFIGURATION, &pio_cfg);
   tuh_init(1);
+#endif
 
   while (true) {
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+    // INT hardware interrupt isn't reaching the RP2040 (see max3421_board.c
+    // — GP_INT never fires, isr_count stays 0 even wired straight to the
+    // chip's own pin 1; likely a damaged pin on this particular chip).
+    // Servicing the driver's interrupt handling here — on core1, which has
+    // nothing else to protect — instead of on core0's hid_task() gives much
+    // lower latency than the original 200ms fallback without risking
+    // starving tud_task() the way polling from core0 did. Safe to call this
+    // often: it goes through the same lock hcd_max3421.c's own accesses use.
+    hcd_int_handler(1, false);
+#endif
     tuh_task();
   }
 }
+
+// Set once the HID report descriptor has been cloned from the first mouse
+// mounted this boot (see tuh_hid_mount_cb) — only ever done once per boot,
+// and only from the mouse's own HID interface mount, not a sibling
+// macro/RGB interface.
+static volatile bool g_report_desc_captured = false;
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
   uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
@@ -620,6 +787,20 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
     g_mouse_instance = instance;
     g_link_state = LINK_MOUNTED_MOUSE;
     parse_mouse_report_descriptor(desc_report, desc_len, &g_layout);
+    if (!g_report_desc_captured) {
+      // Clone the real mouse's own HID report descriptor onto the device
+      // side so reports can be relayed verbatim (see tuh_hid_report_received_cb/
+      // hid_task) instead of re-synthesized into a fixed shape. If it
+      // doesn't fit the clone buffer, the device side stays on the default
+      // boot-mouse descriptor — g_layout must then match THAT, not the real
+      // (larger) one just parsed above, or raw-relay would write/send bytes
+      // shaped for a descriptor the PC was never actually told about.
+      if (!usbd_set_hid_report_descriptor(desc_report, desc_len)) {
+        dbg_printf("[report] descriptor too large to clone (%u bytes), keeping boot-mouse shape\r\n", desc_len);
+        mouse_layout_boot_fallback(&g_layout);
+      }
+      g_report_desc_captured = true;
+    }
   } else if (g_link_state != LINK_MOUNTED_MOUSE) {
     g_link_state = LINK_MOUNTED_OTHER;
   }
@@ -650,7 +831,9 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
 }
 
 // speed in mm/s = counts/ms * 25400 / DPI — matches themouseapp.cpp:686-687.
-static float accel_speed_mm_s(int8_t counts, float dt_ms) {
+// counts is int32 (not int8) since a real mouse's X/Y field can be wider
+// than 8 bits — see clamp_to_field().
+static float accel_speed_mm_s(int32_t counts, float dt_ms) {
   if (dt_ms <= 0.0f || g_mouse_dpi == 0) return 0.0f;
   return fabsf((float)counts) * 25400.0f / (dt_ms * (float)g_mouse_dpi);
 }
@@ -673,42 +856,33 @@ static float g_rot_carry_x = 0.0f, g_rot_carry_y = 0.0f;
 static float g_ema_x = 0.0f, g_ema_y = 0.0f;
 static float g_snap1_carry_x = 0.0f, g_snap1_carry_y = 0.0f;
 
-static int8_t clamp_i8(int v) {
-  if (v > 127) return 127;
-  if (v < -127) return -127;
-  return (int8_t)v;
-}
-
-// Latched across reports whose report_id doesn't carry button data (e.g. a
-// wheel-only report on a mouse that splits fields across report IDs) —
-// button state is a level, not a delta, so it must not reset just because
-// this particular report didn't mention it.
-static uint8_t g_latched_buttons = 0;
+static rate_counter_t g_mouse_rate;
 
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *report, uint16_t len) {
   // Stop logging every raw report here (core1) to avoid contending with
   // core0's own CDC debug writes in hid_task().
   if (tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_MOUSE && len > 0) {
+    rate_counter_tick(&g_mouse_rate, &g_mouse_poll_hz);
+
     uint8_t this_report_id = g_layout.has_report_id ? report[0] : 0;
     const uint8_t *payload = g_layout.has_report_id ? report + 1 : report;
     uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(len - 1) : len;
 
-    if (hid_field_in_report(&g_layout.buttons, this_report_id)) {
-      g_latched_buttons = (uint8_t)hid_extract_field(payload, payload_len, &g_layout.buttons);
-    }
-
     // Only reports that carry both X and Y drive the transform pipeline and
     // the accel-timing clock below — a wheel-only report on a split-report
-    // mouse must not perturb angle/snap carry state or accel dt_ms.
+    // mouse must not perturb angle/snap carry state or accel dt_ms. Buttons/
+    // wheel/pan/anything else are NOT extracted here at all anymore — they
+    // ride through untouched as part of the raw buffer snapshotted below;
+    // only X/Y ever get read apart from and later written back into it.
     bool has_xy = hid_field_in_report(&g_layout.x, this_report_id) &&
                   hid_field_in_report(&g_layout.y, this_report_id);
-    int rx = 0, ry = 0;
+    int32_t rx = 0, ry = 0;
     int16_t accel_x_q8 = 256, accel_y_q8 = 256;
     bool have_accel = false;
 
     if (has_xy) {
-      int raw_x = clamp_i8((int)hid_extract_field(payload, payload_len, &g_layout.x));
-      int raw_y = clamp_i8((int)hid_extract_field(payload, payload_len, &g_layout.y));
+      int32_t raw_x = clamp_to_field(hid_extract_field(payload, payload_len, &g_layout.x), &g_layout.x);
+      int32_t raw_y = clamp_to_field(hid_extract_field(payload, payload_len, &g_layout.y), &g_layout.y);
       rx = raw_x;
       ry = raw_y;
 
@@ -720,12 +894,12 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
         if (g_angle_enabled) {
           float fx = (float)raw_x * g_angle_cos - (float)raw_y * g_angle_sin + g_rot_carry_x;
           float fy = (float)raw_x * g_angle_sin + (float)raw_y * g_angle_cos + g_rot_carry_y;
-          rx = (int)roundf(fx);
-          ry = (int)roundf(fy);
+          rx = (int32_t)roundf(fx);
+          ry = (int32_t)roundf(fy);
           g_rot_carry_x = fx - rx;
           g_rot_carry_y = fy - ry;
-          rx = clamp_i8(rx);
-          ry = clamp_i8(ry);
+          rx = clamp_to_field(rx, &g_layout.x);
+          ry = clamp_to_field(ry, &g_layout.y);
         }
 
         // Step 0.5: angle snapping, pre-scale EMA-direction pass, matches
@@ -746,13 +920,13 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
           }
           if (near_h) {
             float nx = (float)rx + g_snap1_carry_x;
-            rx = (int)roundf(nx);
+            rx = (int32_t)roundf(nx);
             g_snap1_carry_x = nx - rx;
             ry = 0;
             g_snap1_carry_y = 0.0f;
           } else if (near_v) {
             float ny = (float)ry + g_snap1_carry_y;
-            ry = (int)roundf(ny);
+            ry = (int32_t)roundf(ny);
             g_snap1_carry_y = ny - ry;
             rx = 0;
             g_snap1_carry_x = 0.0f;
@@ -761,8 +935,8 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
             g_snap1_carry_y = 0.0f;
           }
         }
-        rx = clamp_i8(rx);
-        ry = clamp_i8(ry);
+        rx = clamp_to_field(rx, &g_layout.x);
+        ry = clamp_to_field(ry, &g_layout.y);
       } else {
         // Zero the rotation/snap-pass-1 carries so a later Start doesn't
         // resume with stale fractional state from before Stop was pressed.
@@ -775,11 +949,17 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
       float dt_ms = (g_last_report_us == 0) ? 0.0f : (float)(now_us - g_last_report_us) / 1000.0f;
       g_last_report_us = now_us;
 
+      // Speed is computed unconditionally (not just when accel is enabled)
+      // so the app's accel-curve trail can show live speed even while accel
+      // itself is off, for curve-editing preview — see PROTO_CMD_TELEMETRY.
+      float speed_x = accel_speed_mm_s(rx, dt_ms);
+      float speed_y = accel_speed_mm_s(ry, dt_ms);
+      g_speed_x_mm_s = speed_x;
+      g_speed_y_mm_s = speed_y;
+
       // Step 2: accel curve lookup, using the rotated+snapped delta (rx/ry),
       // matches themouseapp.cpp:685-711 (speed computed from post-transform ms.x/y).
       if (g_active && g_accel_enabled) {
-        float speed_x = accel_speed_mm_s((int8_t)rx, dt_ms);
-        float speed_y = accel_speed_mm_s((int8_t)ry, dt_ms);
         if (g_accel_multi) {
           accel_x_q8 = accel_lut_at(g_accel_lut_x, speed_x);
           accel_y_q8 = accel_lut_at(g_accel_lut_y, speed_y);
@@ -793,25 +973,19 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
       have_accel = true;
     }
 
-    int wheel_delta = hid_field_in_report(&g_layout.wheel, this_report_id)
-                           ? clamp_i8((int)hid_extract_field(payload, payload_len, &g_layout.wheel))
-                           : 0;
-    int pan_delta = hid_field_in_report(&g_layout.pan, this_report_id)
-                        ? clamp_i8((int)hid_extract_field(payload, payload_len, &g_layout.pan))
-                        : 0;
-
     critical_section_enter_blocking(&g_mouse_lock);
-    g_mouse.buttons = g_latched_buttons;
+    uint16_t copy_len = len < RAW_REPORT_MAX_LEN ? len : RAW_REPORT_MAX_LEN;
+    memcpy(g_mouse.raw, report, copy_len);
+    g_mouse.raw_len = copy_len;
+    g_mouse.has_xy = has_xy;
     if (has_xy) {
-      g_mouse.x = clamp_i8((int)g_mouse.x + rx);
-      g_mouse.y = clamp_i8((int)g_mouse.y + ry);
+      g_mouse.accum_x += rx;
+      g_mouse.accum_y += ry;
     }
     if (have_accel) {
       g_mouse.accel_x_q8 = accel_x_q8;
       g_mouse.accel_y_q8 = accel_y_q8;
     }
-    g_mouse.wheel = clamp_i8((int)g_mouse.wheel + wheel_delta);
-    g_mouse.pan = clamp_i8((int)g_mouse.pan + pan_delta);
     g_mouse.pending = true;
     critical_section_exit(&g_mouse_lock);
   }
@@ -829,108 +1003,181 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 static int32_t g_carry_x_q8 = 0;
 static int32_t g_carry_y_q8 = 0;
 
-// Q8.8 scaled delta including carry, not yet rounded/clamped to int8 — split
-// out from the old single-shot apply_ratio() so snap pass 2 can inspect the
+static rate_counter_t g_device_rate;
+
+// Timestamp of the last successful tud_hid_report() send (real or pinned-
+// rate keepalive) — drives the keepalive-due check above.
+static uint64_t g_last_hid_send_us = 0;
+
+// Q8.8 scaled delta including carry, not yet rounded/clamped — split out
+// from the old single-shot apply_ratio() so snap pass 2 can inspect the
 // scaled (dx,dy) pair jointly before finalizing, matching themouseapp.cpp's
-// "4. Transform mouse stroke" / "4.5 Angle Snapping" ordering.
-static int32_t scale_axis(int8_t delta, int16_t ratio_q8, int32_t carry_q8) {
-  return (int32_t)delta * ratio_q8 + carry_q8;
+// "4. Transform mouse stroke" / "4.5 Angle Snapping" ordering. delta is
+// int32 (not int8) since local.accum_x/y can exceed int8 range now — it's
+// an accumulated sum, and the underlying field can be wider than 8 bits.
+static int32_t scale_axis(int32_t delta, int16_t ratio_q8, int32_t carry_q8) {
+  return delta * ratio_q8 + carry_q8;
 }
 
-static int8_t finalize_axis(int32_t scaled_q8, int32_t *carry_q8) {
+// Clamps to whatever f's actual bit width represents (see clamp_to_field()),
+// not a hardcoded ±127 — the output field can be wider than 8 bits.
+static int32_t finalize_axis(int32_t scaled_q8, int32_t *carry_q8, const hid_field_t *f) {
   int32_t out = scaled_q8 >> 8; // floor division (two's complement), matches themouseapp.cpp's floor(dx)
   *carry_q8 = scaled_q8 - (out << 8);
-  if (out > 127) out = 127;
-  else if (out < -127) out = -127;
-  return (int8_t)out;
+  return clamp_to_field(out, f);
 }
 
 static void hid_task(void) {
   static uint32_t last_status_ms = 0;
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+  static uint32_t last_poll_ms = 0;
+  static int last_printed_link = -1;
+  static uint8_t last_printed_hirq = 0xFF;
+#endif
   bool ready = tud_hid_ready();
 
   uint32_t now = to_ms_since_boot(get_absolute_time());
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+  // Poll HIRQ at a throttled 200ms cadence, not every main-loop iteration —
+  // tuh_max3421_reg_read() briefly disables the GPIO interrupt while it
+  // runs, and calling it unthrottled here (on core0) was starving tud_task()
+  // enough to knock the native USB device off the bus entirely. Purely
+  // diagnostic now — actual interrupt servicing happens on core1 (see
+  // core1_main()), which has no tud_task() to protect and can poll far
+  // faster. Print on change (link state or any HIRQ bit), plus a 5s
+  // heartbeat so a dead link is distinguishable from "nothing changed yet".
+  if (now - last_poll_ms >= 200) {
+    last_poll_ms = now;
+    uint8_t hirq = tuh_max3421_reg_read(1, MAX3421_HIRQ_ADDR, false);
+    bool changed = (int)g_link_state != last_printed_link || hirq != last_printed_hirq;
+    bool heartbeat = now - last_status_ms >= 5000;
+    if (changed || heartbeat) {
+      last_status_ms = now;
+      last_printed_link = (int)g_link_state;
+      last_printed_hirq = hirq;
+      dbg_printf("[status] mounted=%d ready=%d link=%d hirq=0x%02X isr_count=%lu\r\n", tud_mounted(), ready,
+                 (int)g_link_state, hirq, (unsigned long)max3421_get_isr_count());
+    }
+  }
+#else
   if (now - last_status_ms >= 1000) {
     last_status_ms = now;
-    dbg_printf("[hid_task] mounted=%d ready=%d\r\n", tud_mounted(), ready);
+    dbg_printf("[hid_task] mounted=%d ready=%d link=%d\r\n", tud_mounted(), ready, (int)g_link_state);
   }
+#endif
 
   if (!ready) return;
 
   mouse_state_t local;
   critical_section_enter_blocking(&g_mouse_lock);
   local = g_mouse;
-  // x/y/wheel/pan are deltas accumulated since the last tick (see
-  // mouse_state_t) — zero them now that they've been consumed, so a mouse
-  // that reports wheel on a different report_id than x/y doesn't have its
-  // last nonzero wheel delta resent on every subsequent movement-only report.
-  // buttons/accel_*_q8 are latched state and intentionally left alone.
-  g_mouse.x = 0;
-  g_mouse.y = 0;
-  g_mouse.wheel = 0;
-  g_mouse.pan = 0;
+  // accum_x/y are deltas accumulated since the last tick (see mouse_state_t)
+  // — zero them now that they've been consumed. raw/raw_len/has_xy are
+  // latest-wins snapshots, not accumulators, so they're intentionally left
+  // alone (next report just overwrites them, whether or not this tick
+  // consumed the previous one). accel_*_q8 is likewise latched state.
+  g_mouse.accum_x = 0;
+  g_mouse.accum_y = 0;
   g_mouse.pending = false;
   critical_section_exit(&g_mouse_lock);
 
-  if (!local.pending) return;
-
-  int8_t out_x, out_y;
-  if (!g_active) {
-    // Inactive: pure passthrough. Zero the carries so a later Start doesn't
-    // resume with stale fractional state from before Stop was pressed.
-    out_x = local.x;
-    out_y = local.y;
-    g_carry_x_q8 = 0;
-    g_carry_y_q8 = 0;
-  } else {
-    // Combine sensitivity ratio and accel curve multiplier (both Q8.8) before
-    // the final scale — mirrors live_x/live_y = accel_mult * X_RATIO in
-    // themouseapp.cpp (Randomizer's base_mult is always 1.0 here, out of scope).
-    int32_t combined_x_q8 = ((int32_t)g_x_ratio_q8 * local.accel_x_q8) >> 8;
-    int32_t combined_y_q8 = ((int32_t)g_y_ratio_q8 * local.accel_y_q8) >> 8;
-
-    int32_t scaled_x_q8 = scale_axis(local.x, (int16_t)combined_x_q8, g_carry_x_q8);
-    int32_t scaled_y_q8 = scale_axis(local.y, (int16_t)combined_y_q8, g_carry_y_q8);
-
-    // Step 4.5: angle snapping, post-scale magnitude-preserving pass, matches
-    // themouseapp.cpp:721-758 — redirects the full scaled vector onto the
-    // nearest axis rather than just dropping the off-axis component, to
-    // avoid float-rounding lateral drift.
-    if (g_snap_enabled && g_snap_threshold > 0.0f && (scaled_x_q8 != 0 || scaled_y_q8 != 0)) {
-      float fx = scaled_x_q8 / 256.0f;
-      float fy = scaled_y_q8 / 256.0f;
-      float angle_deg = atan2f(fy, fx) * (180.0f / PROTO_PI);
-      if (angle_deg < 0) angle_deg += 360.0f;
-
-      float snapped = angle_deg;
-      bool should_snap = false;
-      if (fabsf(angle_deg - 0.0f) < g_snap_threshold || fabsf(angle_deg - 360.0f) < g_snap_threshold) {
-        snapped = 0.0f; should_snap = true;
-      } else if (fabsf(angle_deg - 90.0f) < g_snap_threshold) {
-        snapped = 90.0f; should_snap = true;
-      } else if (fabsf(angle_deg - 180.0f) < g_snap_threshold) {
-        snapped = 180.0f; should_snap = true;
-      } else if (fabsf(angle_deg - 270.0f) < g_snap_threshold) {
-        snapped = 270.0f; should_snap = true;
-      }
-
-      if (should_snap) {
-        float mag = sqrtf(fx * fx + fy * fy);
-        if (snapped == 0.0f)        { fx = mag;  fy = 0.0f; }
-        else if (snapped == 180.0f) { fx = -mag; fy = 0.0f; }
-        else if (snapped == 90.0f)  { fx = 0.0f; fy = mag;  }
-        else                        { fx = 0.0f; fy = -mag; }
-        scaled_x_q8 = (int32_t)(fx * 256.0f);
-        scaled_y_q8 = (int32_t)(fy * 256.0f);
-      }
+  if (!local.pending || local.raw_len == 0) {
+    // Experimental pinned-rate keepalive (PROTO_CMD_SET_PIN_RATE): nothing
+    // new from the physical mouse this tick, but if pinning is on and the
+    // configured interval has elapsed since the last send, fall through and
+    // re-relay the last known report anyway. accum_x/accum_y are already 0
+    // (just reset above), so this naturally produces a zero-delta report
+    // through the exact same scale/carry/snap pipeline below — no separate
+    // synthetic-report path needed.
+    bool keepalive_due = false;
+    if (g_pin_rate_enabled && g_pin_rate_hz > 0 && local.raw_len > 0) {
+      uint64_t interval_us = 1000000ULL / g_pin_rate_hz;
+      keepalive_due = (time_us_64() - g_last_hid_send_us) >= interval_us;
     }
-
-    out_x = finalize_axis(scaled_x_q8, &g_carry_x_q8);
-    out_y = finalize_axis(scaled_y_q8, &g_carry_y_q8);
+    if (!keepalive_due) return;
   }
 
-  bool sent = tud_hid_mouse_report(0, local.buttons, out_x, out_y, local.wheel, local.pan);
-  dbg_printf("[send] btn=%u x=%d y=%d wheel=%d sent=%d\r\n", local.buttons, out_x, out_y, local.wheel, sent);
+  // Relay the physical mouse's own most recent report verbatim — buttons,
+  // wheel, pan, and anything we don't parse at all are untouched bytes from
+  // the real device. Only the X/Y bit-field(s), when this particular report
+  // carries them, get overwritten below with the transformed delta before
+  // sending — see notes/usb-identity-passthrough.md.
+  uint8_t out_buf[RAW_REPORT_MAX_LEN];
+  memcpy(out_buf, local.raw, local.raw_len);
+  uint8_t report_id = g_layout.has_report_id ? out_buf[0] : 0;
+  uint8_t *payload = g_layout.has_report_id ? out_buf + 1 : out_buf;
+  uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(local.raw_len - 1) : local.raw_len;
+
+  if (local.has_xy) {
+    int32_t out_x, out_y;
+    if (!g_active) {
+      // Inactive: pure passthrough. Zero the carries so a later Start
+      // doesn't resume with stale fractional state from before Stop.
+      out_x = local.accum_x;
+      out_y = local.accum_y;
+      g_carry_x_q8 = 0;
+      g_carry_y_q8 = 0;
+      g_live_x_q8 = 256;
+      g_live_y_q8 = 256;
+    } else {
+      // Combine sensitivity ratio and accel curve multiplier (both Q8.8) before
+      // the final scale — mirrors live_x/live_y = accel_mult * X_RATIO in
+      // themouseapp.cpp (Randomizer's base_mult is always 1.0 here, out of scope).
+      int32_t combined_x_q8 = ((int32_t)g_x_ratio_q8 * local.accel_x_q8) >> 8;
+      int32_t combined_y_q8 = ((int32_t)g_y_ratio_q8 * local.accel_y_q8) >> 8;
+      g_live_x_q8 = (int16_t)combined_x_q8;
+      g_live_y_q8 = (int16_t)combined_y_q8;
+
+      int32_t scaled_x_q8 = scale_axis(local.accum_x, (int16_t)combined_x_q8, g_carry_x_q8);
+      int32_t scaled_y_q8 = scale_axis(local.accum_y, (int16_t)combined_y_q8, g_carry_y_q8);
+
+      // Step 4.5: angle snapping, post-scale magnitude-preserving pass, matches
+      // themouseapp.cpp:721-758 — redirects the full scaled vector onto the
+      // nearest axis rather than just dropping the off-axis component, to
+      // avoid float-rounding lateral drift.
+      if (g_snap_enabled && g_snap_threshold > 0.0f && (scaled_x_q8 != 0 || scaled_y_q8 != 0)) {
+        float fx = scaled_x_q8 / 256.0f;
+        float fy = scaled_y_q8 / 256.0f;
+        float angle_deg = atan2f(fy, fx) * (180.0f / PROTO_PI);
+        if (angle_deg < 0) angle_deg += 360.0f;
+
+        float snapped = angle_deg;
+        bool should_snap = false;
+        if (fabsf(angle_deg - 0.0f) < g_snap_threshold || fabsf(angle_deg - 360.0f) < g_snap_threshold) {
+          snapped = 0.0f; should_snap = true;
+        } else if (fabsf(angle_deg - 90.0f) < g_snap_threshold) {
+          snapped = 90.0f; should_snap = true;
+        } else if (fabsf(angle_deg - 180.0f) < g_snap_threshold) {
+          snapped = 180.0f; should_snap = true;
+        } else if (fabsf(angle_deg - 270.0f) < g_snap_threshold) {
+          snapped = 270.0f; should_snap = true;
+        }
+
+        if (should_snap) {
+          float mag = sqrtf(fx * fx + fy * fy);
+          if (snapped == 0.0f)        { fx = mag;  fy = 0.0f; }
+          else if (snapped == 180.0f) { fx = -mag; fy = 0.0f; }
+          else if (snapped == 90.0f)  { fx = 0.0f; fy = mag;  }
+          else                        { fx = 0.0f; fy = -mag; }
+          scaled_x_q8 = (int32_t)(fx * 256.0f);
+          scaled_y_q8 = (int32_t)(fy * 256.0f);
+        }
+      }
+
+      out_x = finalize_axis(scaled_x_q8, &g_carry_x_q8, &g_layout.x);
+      out_y = finalize_axis(scaled_y_q8, &g_carry_y_q8, &g_layout.y);
+    }
+
+    hid_write_field(payload, payload_len, &g_layout.x, out_x);
+    hid_write_field(payload, payload_len, &g_layout.y, out_y);
+  }
+
+  bool sent = tud_hid_report(report_id, payload, payload_len);
+  if (sent) {
+    g_last_hid_send_us = time_us_64();
+    rate_counter_tick(&g_device_rate, &g_device_poll_hz);
+  }
+  dbg_printf("[send] rid=%u len=%u xy=%d sent=%d\r\n", report_id, payload_len, local.has_xy, sent);
 }
 
 static void led_task(void) {
@@ -957,10 +1204,37 @@ static void led_task(void) {
   gpio_put(PICO_DEFAULT_LED_PIN, led_on);
 }
 
+#define TELEMETRY_INTERVAL_MS 100 // 10Hz — smooth enough for the UI, well under CDC bandwidth
+
+static void telemetry_task(void) {
+  static uint32_t last_ms = 0;
+  uint32_t now = to_ms_since_boot(get_absolute_time());
+  if (now - last_ms < TELEMETRY_INTERVAL_MS) return;
+  last_ms = now;
+
+  uint8_t payload[17];
+  payload[0] = g_active ? 1 : 0;
+  payload[1] = (uint8_t)(g_live_x_q8 & 0xFF);
+  payload[2] = (uint8_t)((uint16_t)g_live_x_q8 >> 8);
+  payload[3] = (uint8_t)(g_live_y_q8 & 0xFF);
+  payload[4] = (uint8_t)((uint16_t)g_live_y_q8 >> 8);
+  memcpy(&payload[5], (const void *)&g_speed_x_mm_s, 4);
+  memcpy(&payload[9], (const void *)&g_speed_y_mm_s, 4);
+  payload[13] = (uint8_t)(g_mouse_poll_hz & 0xFF);
+  payload[14] = (uint8_t)(g_mouse_poll_hz >> 8);
+  payload[15] = (uint8_t)(g_device_poll_hz & 0xFF);
+  payload[16] = (uint8_t)(g_device_poll_hz >> 8);
+
+  proto_send_frame(PROTO_CMD_TELEMETRY, payload, sizeof(payload));
+}
+
 int main(void) {
+#if !MOUSE_MIDDLEMAN_HOST_MAX3421
   // 125MHz default isn't a clean multiple of 12MHz (USB reference clock);
-  // PIO-USB needs the sysclock to divide evenly.
+  // PIO-USB needs the sysclock to divide evenly. Not needed for the
+  // MAX3421E build — that host backend doesn't touch the sysclock at all.
   set_sys_clock_khz(120000, true);
+#endif
 
   critical_section_init(&g_mouse_lock);
 
@@ -980,13 +1254,40 @@ int main(void) {
   multicore_reset_core1();
   multicore_launch_core1(core1_main);
 
+  // dcd_init() (inside tud_init()) asserts the pull-up immediately, which
+  // would let the PC enumerate against the default boot-mouse HID report
+  // descriptor before core1 has had any chance to mount a physical mouse and
+  // clone its real (possibly larger/differently-shaped) one in via
+  // usbd_set_hid_report_descriptor(). Windows caches whatever descriptor
+  // shape it reads at enumeration time and does not re-read it just because
+  // the config descriptor's bytes changed later — a patch that lands after
+  // the PC has already enumerated has no effect on how it's interpreting the
+  // reports that follow, so raw-relayed reports built for the real mouse's
+  // shape would land at the wrong byte offsets under the PC's stale boot-
+  // mouse assumption. So: drop the pull-up right back down and hold off
+  // connecting until either the report descriptor clone has been attempted
+  // (g_report_desc_captured, set synchronously inside tuh_hid_mount_cb() from
+  // data already passed into that callback — not a blocking transfer, unlike
+  // the identity-string fetches this used to also wait on) or a 2s timeout
+  // elapses, so a PC with no mouse ever attached still gets a working
+  // (default boot-mouse-shaped) device instead of hanging forever.
   tud_init(0);
+  tud_disconnect();
+  bool connected = false;
+  uint32_t boot_ms = to_ms_since_boot(get_absolute_time());
 
   while (true) {
     tud_task();
     cdc_task();
     hid_task();
     led_task();
+    telemetry_task();
+
+    if (!connected &&
+        (g_report_desc_captured || to_ms_since_boot(get_absolute_time()) - boot_ms >= 2000)) {
+      tud_connect();
+      connected = true;
+    }
   }
 }
 

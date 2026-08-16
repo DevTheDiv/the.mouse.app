@@ -18,6 +18,9 @@ const CMD = {
   SET_ANGLE: 0x30,
   SET_SNAP: 0x40,
   SET_ACTIVE: 0x50,
+  DEBUG_LOG: 0x60,
+  TELEMETRY: 0x61,
+  SET_PIN_RATE: 0x70,
   ACK: 0x7e,
   NACK: 0x7f,
 };
@@ -26,14 +29,17 @@ const MAX_PAYLOAD = 240;
 const ACCEL_LUT_SIZE = 512; // matches PROTO_ACCEL_LUT_SIZE / ACCEL_LUT_SIZE in themouseapp.cpp
 const ACCEL_LUT_CHUNK_ENTRIES = 100; // 5-byte header + 100*2 = 205 bytes, well under MAX_PAYLOAD
 
-// TinyUSB's shared placeholder VID/PID (see usb_descriptors.c) — every
-// pico-examples USB demo uses this too, so VID/PID alone is only a
-// candidate filter. The IDENTIFY handshake (magic string in the payload,
-// not just the USB string descriptors) is what actually confirms this is
-// our firmware before anything gets pushed to it.
-const CANDIDATE_VID = 'CAFE';
-const CANDIDATE_PID = '4004';
-
+// The firmware no longer has a fixed VID/PID to filter on: it clones the
+// physical mouse's own device identity (see firmware's usb_descriptors.c /
+// notes/usb-identity-passthrough.md) and — as of the deferred-connect
+// change in main() — doesn't even present itself to the PC at all until a
+// mouse has mounted on its host side, so in practice its VID/PID is
+// whatever mouse is plugged into it (SteelSeries, Logitech, Razer,
+// whatever), never TinyUSB's old 0xCafe/0x4004 placeholder. VID/PID can no
+// longer serve as a candidate filter at all, so every serial port gets
+// probed with the IDENTIFY handshake (magic string in the payload) — that
+// was already the only authoritative check; this just removes the
+// now-meaningless pre-filter in front of it.
 const SCAN_INTERVAL_MS = 3000;
 const IDENTIFY_TIMEOUT_MS = 1000;
 
@@ -54,6 +60,9 @@ let desiredAccelCurve = null; // last-known-good { enabled, multiCurve, maxSpeed
 let desiredAngle = { enabled: false, degrees: 0 };
 let desiredSnap = { enabled: false, thresholdDegrees: 0 };
 let desiredActive = false; // Dashboard Start/Stop — device defaults inactive (pure passthrough) at boot
+let desiredXyEnabled = false; // cached alongside desiredRatios, purely for telemetry's live-sens-shaped output below
+let desiredPinRate = { enabled: false, hz: 1000 }; // experimental — see PROTO_CMD_SET_PIN_RATE in protocol.h
+let telemetryCallback = null; // set via onTelemetry(); called with a live-sens-shaped object on each PROTO_CMD_TELEMETRY frame
 
 function buildFrame(cmd, payload) {
   payload = payload || Buffer.alloc(0);
@@ -90,6 +99,29 @@ function onFrame(cmd, payload) {
   }
   if (cmd === CMD.NACK) {
     console.warn('[mouse-middleman] device NACKed cmd', payload[0], 'reason', payload[1]);
+    return;
+  }
+  if (cmd === CMD.DEBUG_LOG) {
+    console.log('[mouse-middleman:device]', payload.toString('ascii').replace(/[\r\n]+$/, ''));
+    return;
+  }
+  if (cmd === CMD.TELEMETRY) {
+    if (payload.length < 17 || !telemetryCallback) return;
+    telemetryCallback({
+      x: payload.readInt16LE(1) / 256,
+      y: payload.readInt16LE(3) / 256,
+      paused: false, // hardware mode has no equivalent of driver mode's P-key pause
+      randomizerEnabled: false, // explicitly out of scope for hardware mode
+      xyEnabled: desiredXyEnabled,
+      accelEnabled: !!desiredAccelCurve?.enabled,
+      angleEnabled: desiredAngle.enabled,
+      snapEnabled: desiredSnap.enabled,
+      speedX: payload.readFloatLE(5),
+      speedY: payload.readFloatLE(9),
+      mousePollHz: payload.readUInt16LE(13),
+      devicePollHz: payload.readUInt16LE(15),
+    });
+    return;
   }
   // ACK: nothing to do yet — pushes are fire-and-forget.
 }
@@ -201,6 +233,16 @@ function pushSnap(p, snap) {
   p.write(buildFrame(CMD.SET_SNAP, payload));
 }
 
+// Experimental — see PROTO_CMD_SET_PIN_RATE in protocol.h. 1000Hz is the
+// real ceiling (RP2040's native USB is Full-Speed-only); clamped here too,
+// not just firmware-side, so the UI can't push something misleading.
+function pushPinRate(p, pinRate) {
+  const payload = Buffer.alloc(3);
+  payload.writeUInt8(pinRate?.enabled ? 1 : 0, 0);
+  payload.writeUInt16LE(Math.max(0, Math.min(1000, Number(pinRate?.hz) || 0)), 1);
+  p.write(buildFrame(CMD.SET_PIN_RATE, payload));
+}
+
 function pushActive(p, active) {
   p.write(buildFrame(CMD.SET_ACTIVE, Buffer.from([active ? 1 : 0])));
 }
@@ -234,6 +276,7 @@ async function tryConnect(candidate) {
         sendAccelCurve(p, desiredAccelCurve, desiredDpi);
         pushAngle(p, desiredAngle);
         pushSnap(p, desiredSnap);
+        pushPinRate(p, desiredPinRate);
         pushActive(p, desiredActive);
         resolve(true);
       });
@@ -241,19 +284,28 @@ async function tryConnect(candidate) {
   });
 }
 
+let scanning = false;
+
 async function scanOnce() {
-  if (!SerialPortCtor || port) return;
-  let list;
+  if (!SerialPortCtor || port || scanning) return;
+  scanning = true;
   try {
-    list = await SerialPortCtor.list();
-  } catch {
-    return;
-  }
-  const candidates = list.filter(
-    (p) => (p.vendorId || '').toUpperCase() === CANDIDATE_VID && (p.productId || '').toUpperCase() === CANDIDATE_PID
-  );
-  for (const candidate of candidates) {
-    if (await tryConnect(candidate)) return;
+    let list;
+    try {
+      list = await SerialPortCtor.list();
+    } catch {
+      return;
+    }
+    // No VID/PID filter — see the comment above SCAN_INTERVAL_MS. Every
+    // listed serial port gets a ~1s IDENTIFY probe (open, write, wait,
+    // close on no/bad response) until one answers; the `scanning` guard
+    // above keeps a slow full sweep (many COM ports) from overlapping with
+    // itself on the next SCAN_INTERVAL_MS tick.
+    for (const candidate of list) {
+      if (await tryConnect(candidate)) return;
+    }
+  } finally {
+    scanning = false;
   }
 }
 
@@ -272,6 +324,7 @@ function truthy10(value) {
 // Snap_Threshold — see settings.ini fields in CLAUDE.md).
 function pushSettings(settings) {
   const xyEnabled = truthy10(settings?.XY_Enabled);
+  desiredXyEnabled = xyEnabled;
   const x = xyEnabled ? Number(settings?.X_Sensitivity ?? 1) : 1;
   const y = xyEnabled ? Number(settings?.Y_Sensitivity ?? 1) : 1;
   desiredRatios = { x: Number.isFinite(x) ? x : 1, y: Number.isFinite(y) ? y : 1 };
@@ -283,10 +336,15 @@ function pushSettings(settings) {
   desiredAngle = { enabled: settings?.Angle_Enabled === '1', degrees: Number(settings?.Angle_Value ?? 0) || 0 };
   desiredSnap = { enabled: settings?.Snap_Enabled === '1', thresholdDegrees: Number(settings?.Snap_Threshold ?? 0) || 0 };
 
+  // Experimental, default OFF — see PROTO_CMD_SET_PIN_RATE in protocol.h.
+  const pinHz = Number(settings?.Pin_Rate_Hz ?? 1000);
+  desiredPinRate = { enabled: settings?.Pin_Rate_Enabled === '1', hz: Number.isFinite(pinHz) && pinHz > 0 ? pinHz : 1000 };
+
   if (isConnected()) {
     pushXYSens(port, desiredRatios);
     pushAngle(port, desiredAngle);
     pushSnap(port, desiredSnap);
+    pushPinRate(port, desiredPinRate);
   }
 }
 
@@ -304,4 +362,11 @@ function setActive(active) {
   if (isConnected()) pushActive(port, desiredActive);
 }
 
-module.exports = { start, pushSettings, pushAccelCurve, setActive, isConnected };
+// cb is called with a live-sens-shaped object (see CMD.TELEMETRY in onFrame())
+// on every PROTO_CMD_TELEMETRY frame — electron.cjs relays it to the renderer
+// on the same 'live-sens' channel driver mode's stdout parsing already uses.
+function onTelemetry(cb) {
+  telemetryCallback = cb;
+}
+
+module.exports = { start, pushSettings, pushAccelCurve, setActive, isConnected, onTelemetry };

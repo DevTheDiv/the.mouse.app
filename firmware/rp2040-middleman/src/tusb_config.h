@@ -14,9 +14,22 @@ extern "C" {
 // Device stack: native USB (rhport0), presents to the PC as a HID mouse
 #define CFG_TUD_ENABLED 1
 
-// Host stack: PIO-USB (rhport1), reads the physical mouse
-#define CFG_TUH_ENABLED     1
+// Host stack (rhport1), reads the physical mouse — either PIO-USB (default
+// build) or a MAX3421E USB host shield over SPI (MOUSE_MIDDLEMAN_HOST_MAX3421,
+// set by the mouse_middleman_max3421 CMake target). See src/max3421_board.h.
+// MOUSE_MIDDLEMAN_BARE (mouse_middleman_bare target) disables the host stack
+// entirely — device-side-only bring-up test, no PIO-USB or MAX3421E code at
+// all, to isolate USB/board bring-up from anything host-stack-related.
+#if MOUSE_MIDDLEMAN_BARE
+#define CFG_TUH_ENABLED 0
+#else
+#define CFG_TUH_ENABLED 1
+#if MOUSE_MIDDLEMAN_HOST_MAX3421
+#define CFG_TUH_MAX3421 1
+#else
 #define CFG_TUH_RPI_PIO_USB 1
+#endif
+#endif
 
 #ifndef CFG_TUSB_MEM_SECTION
 #define CFG_TUSB_MEM_SECTION
@@ -36,8 +49,12 @@ extern "C" {
 
 #define CFG_TUD_HID 1
 
-// Report descriptor + report buffer are small (mouse only)
-#define CFG_TUD_HID_EP_BUFSIZE 16
+// Sized to match CFG_TUH_HID_EPIN_BUFSIZE (the host-side report buffer) —
+// device-side reports are now the real mouse's own report bytes relayed
+// through (see usbd_set_hid_report_descriptor()), not just the small fixed
+// boot-mouse shape, so this needs to hold whatever the largest real report
+// is, plus one byte for a prepended report ID.
+#define CFG_TUD_HID_EP_BUFSIZE 64
 
 // CDC (virtual serial) — debug console only, temporary while bringing up
 // support for host mice that don't use the boot-protocol report layout.

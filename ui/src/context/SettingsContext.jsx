@@ -39,6 +39,8 @@ export function SettingsProvider({ children }) {
         Snap_Enabled:         raw.Snap_Enabled                     === '1',
         Snap_Threshold:       parseFloat(raw.Snap_Threshold)       || 20,
         Input_Mode:           ['driver', 'hardware'].includes(raw.Input_Mode) ? raw.Input_Mode : 'auto',
+        Pin_Rate_Enabled:     raw.Pin_Rate_Enabled                 === '1',
+        Pin_Rate_Hz:          parseInt(raw.Pin_Rate_Hz)            || 1000,
       };
       setSettings(normalized);
       setOriginalSettings(JSON.stringify(normalized));
@@ -97,6 +99,8 @@ export function SettingsProvider({ children }) {
         Snap_Enabled:         settings.Snap_Enabled  ? '1' : '0',
         Snap_Threshold:       String(settings.Snap_Threshold),
         Input_Mode:           settings.Input_Mode,
+        Pin_Rate_Enabled:     settings.Pin_Rate_Enabled ? '1' : '0',
+        Pin_Rate_Hz:          String(settings.Pin_Rate_Hz),
       };
       await window.api.saveSettings(toSave);
       await window.api.restartAppIfRunning();

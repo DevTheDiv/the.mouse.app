@@ -19,9 +19,10 @@ const DRIVER_STATUS = {
   reboot_required: { color: 'warning', label: 'Driver Installed (Not Active)', Icon: Warning     },
 };
 
-function ToggleRow({ label, hint, checked, onChange }) {
+function ToggleRow({ label, hint, checked, onChange, disabled = false }) {
   return (
     <FormControlLabel
+      disabled={disabled}
       control={<Switch checked={checked} onChange={(e) => onChange(e.target.checked)} color="primary" />}
       label={
         <Box sx={{ ml: 0.5 }}>
@@ -247,6 +248,34 @@ export default function Settings() {
                 <Typography variant="caption" color="text.secondary">Always use the software driver, even if hardware is plugged in</Typography>
               </Box>
             } />
+          </RadioGroup>
+        </FormControl>
+      </Paper>
+
+      {/* Experimental */}
+      <Paper sx={{ p: 3, mb: 3, opacity: effectiveMode === 'hardware' ? 1 : 0.5 }}>
+        <Typography variant="h6" sx={{ mb: 0.5 }}>Experimental</Typography>
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2 }}>
+          Early features for the RP2040 hardware middleman — require Input Method above to be
+          actively using hardware ({effectiveMode === 'hardware' ? 'currently is' : 'currently isn’t'}).
+        </Typography>
+
+        <ToggleRow
+          label="Pin Polling Rate"
+          hint="Guarantees a minimum HID report rate by sending zero-delta keepalive reports whenever the mouse itself has nothing new, instead of leaving the USB link idle between real movements. 1000Hz is the hardware ceiling — RP2040's native USB is Full-Speed only."
+          checked={!!settings.Pin_Rate_Enabled}
+          onChange={(val) => updateSetting('Pin_Rate_Enabled', val)}
+          disabled={effectiveMode !== 'hardware'}
+        />
+
+        <FormControl disabled={effectiveMode !== 'hardware' || !settings.Pin_Rate_Enabled} sx={{ ml: 0.5, mt: 0.5 }}>
+          <RadioGroup
+            row
+            value={String(settings.Pin_Rate_Hz)}
+            onChange={(e) => updateSetting('Pin_Rate_Hz', parseInt(e.target.value))}
+          >
+            <FormControlLabel value="500" control={<Radio size="small" />} label="500 Hz" />
+            <FormControlLabel value="1000" control={<Radio size="small" />} label="1000 Hz" />
           </RadioGroup>
         </FormControl>
       </Paper>

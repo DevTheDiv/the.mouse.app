@@ -1266,6 +1266,10 @@ app.whenReady().then(async () => {
   await createTray();
   setupIPC();
   refreshShortcuts();
+  // Relay hardware-mode telemetry (already live-sens-shaped, see
+  // mouse-middleman.cjs) on the same channel driver mode's stdout parsing
+  // uses, so Dashboard.jsx/AccelCurve.jsx need no mode-specific listener.
+  mouseMiddleman.onTelemetry((data) => mainWindow?.webContents.send('live-sens', data));
   mouseMiddleman.start();
 
   // If app was running when last closed, resume it. Delayed briefly so

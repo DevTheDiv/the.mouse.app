@@ -12,7 +12,7 @@ export default function Dashboard() {
   const [tools,        setTools]        = useState({ randomizer: true, xy: true, accel: false, angle: false, snap: false });
   const [error,        setError]        = useState(null);
   const [loading,      setLoading]      = useState(false);
-  const [liveSens,     setLiveSens]     = useState({ x: 1.0, y: 1.0, paused: false, randomizerEnabled: false, xyEnabled: false, accelEnabled: false, angleEnabled: false, snapEnabled: false });
+  const [liveSens,     setLiveSens]     = useState({ x: 1.0, y: 1.0, paused: false, randomizerEnabled: false, xyEnabled: false, accelEnabled: false, angleEnabled: false, snapEnabled: false, mousePollHz: 0, devicePollHz: 0 });
 
   const isRunning = status === 'running';
   const isHardwareMode = effectiveMode === 'hardware';
@@ -102,7 +102,7 @@ export default function Dashboard() {
           {isRunning ? 'Active' : 'Inactive'}
         </Typography>
 
-        {isRunning && !isHardwareMode && (
+        {isRunning && (
           <Box sx={{ mb: 6, width: '100%' }}>
             <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 2, letterSpacing: 2, textTransform: 'uppercase', opacity: 0.7 }}>
               Live Multipliers
@@ -121,12 +121,12 @@ export default function Dashboard() {
                 </Typography>
               </Box>
             </Box>
-          </Box>
-        )}
-
-        {isRunning && isHardwareMode && (
-          <Box sx={{ mb: 6, width: '100%', display: 'flex', justifyContent: 'center' }}>
-            <Chip icon={<Usb />} color="success" variant="outlined" label="Transforms applied on-device" />
+            {isHardwareMode && (
+              <Box sx={{ display: 'flex', gap: 1.5, justifyContent: 'center', mt: 2 }}>
+                <Chip icon={<Usb />} size="small" variant="outlined" label={`Mouse: ${liveSens.mousePollHz || 0} Hz`} />
+                <Chip icon={<Usb />} size="small" variant="outlined" label={`Device: ${liveSens.devicePollHz || 0} Hz`} />
+              </Box>
+            )}
           </Box>
         )}
 

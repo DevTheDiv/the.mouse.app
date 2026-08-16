@@ -4,11 +4,13 @@
 #include <stdint.h>
 
 // Config-push protocol between the.mouse.app (Electron main process) and
-// this firmware, carried over the existing CDC serial interface (the same
-// one currently used for ASCII debug logging — see dbg_printf() in main.c).
-// Binary frames and ASCII debug text share one TX/RX stream during
-// bring-up; the frame parser must resync on any malformed frame rather
-// than assume clean framing.
+// this firmware, carried over the existing CDC serial interface. Debug
+// logging (dbg_printf() in main.c) also rides this same stream, framed as
+// PROTO_CMD_DEBUG_LOG rather than loose ASCII, so the PC side can always
+// tell it apart from config-protocol frames by checksum rather than by
+// "didn't parse as anything else." The frame parser still resyncs on any
+// malformed frame rather than assume clean framing (e.g. mid-boot noise
+// before the first valid SYNC byte).
 //
 // Wire format, all multi-byte fields little-endian:
 //
@@ -63,6 +65,36 @@ typedef enum {
   // so a freshly-flashed or freshly-plugged-in device is transparent until
   // the.mouse.app explicitly turns it on.
   PROTO_CMD_SET_ACTIVE = 0x50, // PC -> device, payload: u8 active
+
+  // Diagnostics: rides the same CDC stream as config frames rather than
+  // being unframed loose ASCII, so the PC side can tell debug text apart
+  // from binary frames deterministically (checksum-validated) instead of
+  // by "didn't parse as anything else" heuristics.
+  PROTO_CMD_DEBUG_LOG = 0x60, // device -> PC, payload: raw ASCII text (no NUL terminator, may contain \r\n)
+
+  // Live telemetry, pushed unsolicited on a fixed cadence (see
+  // TELEMETRY_INTERVAL_MS in main.c) — feeds the in-app live multiplier
+  // display and accel-curve trail (the same UI driver mode's stdout
+  // "live-sens" line already feeds) plus the polling-rate readouts, which
+  // driver mode has no equivalent of. Payload, all little-endian:
+  //   [0]      u8     active (0/1) — Dashboard Start/Stop state
+  //   [1..2]   int16  live_x_q8   Q8.8, combined accel*sens multiplier, X (1.0 == 256 when inactive)
+  //   [3..4]   int16  live_y_q8   Q8.8, same, Y
+  //   [5..8]   float  speed_x_mm_s  LE, axial mouse speed, X (0 if no XY-carrying report yet)
+  //   [9..12]  float  speed_y_mm_s  LE, same, Y
+  //   [13..14] u16    mouse_poll_hz   LE, measured physical-mouse report rate (host side)
+  //   [15..16] u16    device_poll_hz  LE, measured PC-facing report send rate (device side)
+  PROTO_CMD_TELEMETRY = 0x61,
+
+  // Experimental: pins a guaranteed-minimum HID report rate by having the
+  // device emit synthetic zero-delta reports to fill any gap wider than
+  // the configured interval, rather than only sending when the physical
+  // mouse actually produced something new. Purely a link-cadence knob —
+  // 1000Hz is the hard ceiling regardless of min_hz requested, since
+  // RP2040's native USB is Full-Speed-only (bInterval already fixed at
+  // 1ms/1000Hz in usb_descriptors.c; nothing sent faster than that would
+  // ever actually get polled). See CLAUDE.md's "Input Method" section.
+  PROTO_CMD_SET_PIN_RATE = 0x70, // PC -> device, payload: u8 enabled, u16 min_hz LE
 
   // Replies
   PROTO_CMD_ACK  = 0x7E, // device -> PC, payload: 1 byte = the CMD being acked

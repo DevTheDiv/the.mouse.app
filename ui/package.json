@@ -1,6 +1,6 @@
 {
   "name": "themouse-app",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "TheMouse.app",
   "author": "DevTheDiv",
   "main": "electron.cjs",
