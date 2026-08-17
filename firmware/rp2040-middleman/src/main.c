@@ -2,20 +2,27 @@
 //   - roothub port0 (native USB)  -> TinyUSB device stack, presents as a HID mouse to the PC
 //   - roothub port1 (PIO-USB)     -> TinyUSB host stack, reads the physical mouse
 //
-// Bare passthrough is confirmed working end-to-end. XY sensitivity, Accel
-// Curve, Angle Correction, and Angle Snapping are all applied to forwarded
-// reports, pushed live from the.mouse.app over the CDC control channel —
-// see protocol.h. Randomizer is explicitly out of scope (see project
-// memory project_rp2040_hardware_middleman: it's a live random walk, not a
+// The PC-facing side is a fixed, synthetic boot-mouse-shaped device (see
+// usb_descriptors.c) — we no longer clone the physical mouse's own HID
+// report descriptor onto it. Every physical mouse's reports, whatever
+// their actual shape, get translated into that one fixed shape here
+// before being sent on. XY sensitivity, Accel Curve, Angle Correction, and
+// Angle Snapping are all applied along the way, pushed live from
+// the.mouse.app over the CDC control channel — see protocol.h. Randomizer
+// is explicitly out of scope (see project memory
+// project_rp2040_hardware_middleman: it's a live random walk, not a
 // static push).
 //
 // The host side negotiates Report Protocol (not Boot Protocol) and parses
 // each mounted mouse's actual HID report descriptor at mount time (see
 // "Generic HID mouse report layout" below) to locate buttons/X/Y/wheel/pan
 // wherever that specific mouse puts them, instead of assuming the 3-byte
-// boot-mouse layout. Boot Protocol was tried first and confirmed working
-// for movement/buttons, but many mice truncate wheel data out of their
-// boot-protocol report entirely — see DEBUG_SESSION_NOTES.md.
+// boot-mouse layout — that parsed layout (g_layout) is only ever used to
+// read the physical mouse's own reports. g_output_layout, always the fixed
+// shape above, is what gets written into the report sent to the PC. Boot
+// Protocol was tried first and confirmed working for movement/buttons, but
+// many mice truncate wheel data out of their boot-protocol report entirely
+// — see DEBUG_SESSION_NOTES.md.
 
 #include <math.h>
 #include <stdarg.h>
@@ -51,22 +58,24 @@ extern uint8_t tuh_max3421_reg_read(uint8_t rhport, uint8_t reg, bool in_isr);
 #define MAX3421_HIRQ_ADDR 0xC8
 #endif
 
-// raw/raw_len is the most recent physical report verbatim (buttons, wheel,
-// pan, and anything we don't parse at all ride along untouched — only the
-// X/Y bit-field(s) get overwritten, in hid_task(), right before send).
-// accum_x/accum_y are the transformed X/Y delta accumulated since hid_task()
-// last consumed them (zeroed there), since a mouse can send multiple
-// physical reports between two hid_task() ticks; accel_*_q8 are latched
-// (most recent report that carried X/Y wins) — see tuh_hid_report_received_cb().
-#define RAW_REPORT_MAX_LEN 64 // matches CFG_TUH_HID_EPIN_BUFSIZE / CFG_TUD_HID_EP_BUFSIZE
+// accum_x/accum_y/accum_wheel/accum_pan are deltas accumulated since
+// hid_task() last consumed them (zeroed there), since a physical mouse can
+// send multiple reports between two hid_task() ticks — every one of them
+// gets folded in rather than only the latest surviving, unlike the old
+// raw-relay scheme this replaced. buttons is latched (absolute/held state,
+// not a delta — most recent report that carried it wins), same as
+// accel_*_q8. has_data is set the first time any real physical report has
+// been seen this connection, so hid_task() knows a pinned-rate keepalive
+// has something to repeat.
 typedef struct {
-  uint8_t raw[RAW_REPORT_MAX_LEN];
-  uint16_t raw_len;
-  bool has_xy; // whether `raw` (the latest report) itself carries an X/Y field
+  bool has_data;
   int32_t accum_x;
   int32_t accum_y;
+  int32_t accum_wheel;
+  int32_t accum_pan;
   int16_t accel_x_q8; // accel curve multiplier for this report, Q8.8 (256 = 1.0x)
   int16_t accel_y_q8;
+  uint8_t buttons;
   bool pending;
 } mouse_state_t;
 
@@ -482,13 +491,13 @@ typedef struct {
 } hid_global_state_t;
 
 // Classic 3/5-byte boot-mouse layout (no report ID; buttons/x/y/wheel/pan
-// all 8-bit fields) — used both as parse_mouse_report_descriptor()'s
-// safety net below when a descriptor doesn't yield usable X/Y, and directly
-// by tuh_hid_mount_cb() when the real descriptor was parsed fine but didn't
-// fit in the device-side clone buffer (see usbd_set_hid_report_descriptor):
-// in that case the device is still presenting the default boot-mouse
-// descriptor to the PC, so the layout used to read/write reports here must
-// match that, not whatever the real (larger) descriptor actually describes.
+// all 8-bit fields) — used as parse_mouse_report_descriptor()'s safety net
+// below when a descriptor doesn't yield usable X/Y, and by
+// tuh_hid_umount_cb() to reset g_layout to something inert while no mouse
+// is mounted. Also happens to be identical in shape to g_output_layout,
+// the fixed report layout always presented to the PC (see that constant's
+// own comment) — that's a coincidence of both being "the simplest possible
+// mouse report", not a dependency between the two.
 static void mouse_layout_boot_fallback(mouse_layout_t *out) {
   memset(out, 0, sizeof(*out));
   out->has_report_id = false;
@@ -732,7 +741,7 @@ static void dbg_log_layout(const mouse_layout_t *l) {
 //--------------------------------------------------------------------+
 
 static void core1_main(void) {
-  sleep_ms(10);
+  sleep_ms(50);
 
   // Request Report Protocol, not Boot Protocol — boot-capable mice often
   // truncate their boot-protocol report to buttons/x/y only, dropping wheel
@@ -742,14 +751,6 @@ static void core1_main(void) {
 
 #if MOUSE_MIDDLEMAN_HOST_MAX3421
   max3421_board_init();
-  // No raw pre-init SPI probing here anymore — it used unlocked, direct SPI
-  // access (bypassing tuh_max3421_reg_read()'s locking) for several seconds
-  // after boot, which overlapped with hid_task() on core0 already polling
-  // HIRQ via the *locked* path — two cores hitting the same SPI1 hardware
-  // unsynchronized wedged the bus and kept the native USB device from ever
-  // enumerating. The [status] line in hid_task() (core0) gives the same
-  // revision/HIRQ visibility safely, via the one locking mechanism both
-  // cores actually share.
   tuh_init(1);
 #else
   pio_usb_configuration_t pio_cfg = PIO_USB_DEFAULT_CONFIG;
@@ -759,60 +760,76 @@ static void core1_main(void) {
 
   while (true) {
 #if MOUSE_MIDDLEMAN_HOST_MAX3421
-    // INT hardware interrupt isn't reaching the RP2040 (see max3421_board.c
-    // — GP_INT never fires, isr_count stays 0 even wired straight to the
-    // chip's own pin 1; likely a damaged pin on this particular chip).
-    // Servicing the driver's interrupt handling here — on core1, which has
-    // nothing else to protect — instead of on core0's hid_task() gives much
-    // lower latency than the original 200ms fallback without risking
-    // starving tud_task() the way polling from core0 did. Safe to call this
-    // often: it goes through the same lock hcd_max3421.c's own accesses use.
     hcd_int_handler(1, false);
 #endif
     tuh_task();
   }
 }
 
-// Set once the HID report descriptor has been cloned from the first mouse
-// mounted this boot (see tuh_hid_mount_cb) — only ever done once per boot,
-// and only from the mouse's own HID interface mount, not a sibling
-// macro/RGB interface.
-static volatile bool g_report_desc_captured = false;
+// Set (core1) each time a physical mouse interface mounts — the very first
+// one this boot, and any later hotplug swap alike. The main loop (core0)
+// answers with one clean tud_disconnect()/tud_connect() cycle.
+//
+// The PC-facing descriptor itself never changes (see g_output_layout) — we
+// still present the same fixed, generic mouse shape before and after, so
+// this isn't the old clone-a-different-descriptor-in dance. The point is
+// purely *when* the PC first sees us: at boot we connect immediately with
+// nothing yet known about any physical mouse (so a PC with no mouse
+// attached at all still gets a working device right away), but that also
+// means the PC's very first enumeration — and whatever the OS decided
+// during it — happened blind. Once a mouse actually mounts and g_layout
+// is populated, forcing a fresh enumeration gives the PC's HID stack a
+// clean negotiation to redo with an actual mouse behind it, rather than
+// leaning on whatever state carried over from the blind one.
+static volatile bool g_reconnect_needed = false;
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
   uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
-  if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+  mouse_layout_t temp_layout;
+  parse_mouse_report_descriptor(desc_report, desc_len, &temp_layout);
+  bool is_mouse = (itf_protocol == HID_ITF_PROTOCOL_MOUSE) ||
+                  (temp_layout.x.present && temp_layout.y.present);
+
+  // A gaming mouse commonly exposes several HID interfaces on the same
+  // physical device (this one has 4: cursor movement plus vendor macro/DPI/
+  // lighting interfaces) — tuh_hid_mount_cb fires once per interface, in
+  // whatever order they enumerate. Any of those siblings can innocently
+  // satisfy the is_mouse heuristic too (e.g. a macro interface that also
+  // happens to declare a Generic Desktop X/Y-labeled field). Previously,
+  // whichever interface mounted *last* won g_mouse_dev_addr/instance
+  // unconditionally — if that was a sibling that only ever sends sporadic
+  // button/DPI reports instead of the real motion stream, tracking silently
+  // moved off the interface actually producing movement and froze there:
+  // LED solid (a "mouse" is mounted), the last real motion report's numbers
+  // stuck in telemetry forever after, and the cursor dead. Once a specific
+  // interface is confirmed and tracked, keep it — a *different* interface
+  // mounting is never grounds to steal tracking away from one already live;
+  // only that same interface remounting (or a fresh mount after its own
+  // unmount cleared g_mouse_dev_addr, see tuh_hid_umount_cb) should update it.
+  bool already_tracking_other = (g_mouse_dev_addr != 0xFF) &&
+                                 !(g_mouse_dev_addr == dev_addr && g_mouse_instance == instance);
+
+  if (is_mouse && !already_tracking_other) {
     g_mouse_dev_addr = dev_addr;
     g_mouse_instance = instance;
     g_link_state = LINK_MOUNTED_MOUSE;
-    parse_mouse_report_descriptor(desc_report, desc_len, &g_layout);
-    if (!g_report_desc_captured) {
-      // Clone the real mouse's own HID report descriptor onto the device
-      // side so reports can be relayed verbatim (see tuh_hid_report_received_cb/
-      // hid_task) instead of re-synthesized into a fixed shape. If it
-      // doesn't fit the clone buffer, the device side stays on the default
-      // boot-mouse descriptor — g_layout must then match THAT, not the real
-      // (larger) one just parsed above, or raw-relay would write/send bytes
-      // shaped for a descriptor the PC was never actually told about.
-      if (!usbd_set_hid_report_descriptor(desc_report, desc_len)) {
-        dbg_printf("[report] descriptor too large to clone (%u bytes), keeping boot-mouse shape\r\n", desc_len);
-        mouse_layout_boot_fallback(&g_layout);
-      }
-      g_report_desc_captured = true;
-    }
+    // g_layout describes how to *read* this mouse's own reports only — it
+    // has no bearing on what descriptor bytes go to the PC.
+    g_layout = temp_layout;
+    g_reconnect_needed = true;
   } else if (g_link_state != LINK_MOUNTED_MOUSE) {
     g_link_state = LINK_MOUNTED_OTHER;
   }
 
   uint16_t vid = 0, pid = 0;
   tuh_vid_pid_get(dev_addr, &vid, &pid);
-  dbg_printf("\r\n[mount] addr=%u inst=%u vid=%04x pid=%04x protocol=%u desc_len=%u\r\n",
-             dev_addr, instance, vid, pid, itf_protocol, desc_len);
+  dbg_printf("\r\n[mount] addr=%u inst=%u vid=%04x pid=%04x protocol=%u desc_len=%u is_mouse=%d\r\n",
+             dev_addr, instance, vid, pid, itf_protocol, desc_len, is_mouse);
   if (desc_report && desc_len > 0) {
     dbg_hex_dump(desc_report, desc_len);
   }
-  if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
+  if (is_mouse) {
     dbg_log_layout(&g_layout);
   }
 
@@ -827,6 +844,20 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     g_mouse_dev_addr = 0xFF;
     g_mouse_instance = 0xFF;
     g_link_state = LINK_NONE;
+
+    // Clear accumulated state (including has_data) so stale deltas and a
+    // pending=true flag from the old device don't fire a spurious report
+    // to the PC before the new mouse's first real report arrives.
+    critical_section_enter_blocking(&g_mouse_lock);
+    memset(&g_mouse, 0, sizeof(g_mouse));
+    g_mouse.accel_x_q8 = 256;
+    g_mouse.accel_y_q8 = 256;
+    critical_section_exit(&g_mouse_lock);
+
+    // Reset layout to safe defaults so a stray report from a not-yet-
+    // unmounted sibling interface can't be read with stale field offsets
+    // from the disconnected mouse.
+    mouse_layout_boot_fallback(&g_layout);
   }
 }
 
@@ -861,19 +892,24 @@ static rate_counter_t g_mouse_rate;
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *report, uint16_t len) {
   // Stop logging every raw report here (core1) to avoid contending with
   // core0's own CDC debug writes in hid_task().
-  if (tuh_hid_interface_protocol(dev_addr, instance) == HID_ITF_PROTOCOL_MOUSE && len > 0) {
+  if (dev_addr == g_mouse_dev_addr && instance == g_mouse_instance && len > 0) {
     rate_counter_tick(&g_mouse_rate, &g_mouse_poll_hz);
 
-    uint8_t this_report_id = g_layout.has_report_id ? report[0] : 0;
-    const uint8_t *payload = g_layout.has_report_id ? report + 1 : report;
-    uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(len - 1) : len;
+    uint8_t this_report_id = 0;
+    const uint8_t *payload = report;
+    uint16_t payload_len = len;
+
+    if (g_layout.has_report_id && len > 1) {
+      this_report_id = report[0];
+      payload = report + 1;
+      payload_len = (uint16_t)(len - 1);
+    }
 
     // Only reports that carry both X and Y drive the transform pipeline and
     // the accel-timing clock below — a wheel-only report on a split-report
     // mouse must not perturb angle/snap carry state or accel dt_ms. Buttons/
-    // wheel/pan/anything else are NOT extracted here at all anymore — they
-    // ride through untouched as part of the raw buffer snapshotted below;
-    // only X/Y ever get read apart from and later written back into it.
+    // wheel/pan are extracted separately, below, independent of has_xy —
+    // a split-report mouse can send them in a different report ID than X/Y.
     bool has_xy = hid_field_in_report(&g_layout.x, this_report_id) &&
                   hid_field_in_report(&g_layout.y, this_report_id);
     int32_t rx = 0, ry = 0;
@@ -973,15 +1009,42 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
       have_accel = true;
     }
 
+    // Wheel/pan are relative deltas like X/Y, just on their own usage pages
+    // — extract and accumulate them the same way rather than the old
+    // latest-wins raw-byte relay, so a mouse that fires two scroll reports
+    // between hid_task() ticks doesn't drop the first one.
+    bool has_wheel = hid_field_in_report(&g_layout.wheel, this_report_id);
+    bool has_pan = hid_field_in_report(&g_layout.pan, this_report_id);
+    int32_t wheel_delta = has_wheel ? clamp_to_field(hid_extract_field(payload, payload_len, &g_layout.wheel),
+                                                       &g_layout.wheel)
+                                     : 0;
+    int32_t pan_delta = has_pan ? clamp_to_field(hid_extract_field(payload, payload_len, &g_layout.pan),
+                                                  &g_layout.pan)
+                                 : 0;
+
+    // Buttons are absolute/held state, not a delta — latch whichever report
+    // last carried them. bit_size is capped at 8 by the parser, so this
+    // always fits the fixed 1-byte output field untouched.
+    bool has_buttons = hid_field_in_report(&g_layout.buttons, this_report_id);
+    uint8_t buttons = has_buttons ? (uint8_t)hid_extract_field(payload, payload_len, &g_layout.buttons) : 0;
+
+    if (!has_xy && !has_wheel && !has_pan && !has_buttons) {
+      // Nothing in this report maps to anything the PC-facing side sends —
+      // e.g. a sibling report ID carrying DPI/macro-button state on a
+      // gaming mouse. Nothing to relay.
+      tuh_hid_receive_report(dev_addr, instance);
+      return;
+    }
+
     critical_section_enter_blocking(&g_mouse_lock);
-    uint16_t copy_len = len < RAW_REPORT_MAX_LEN ? len : RAW_REPORT_MAX_LEN;
-    memcpy(g_mouse.raw, report, copy_len);
-    g_mouse.raw_len = copy_len;
-    g_mouse.has_xy = has_xy;
+    g_mouse.has_data = true;
     if (has_xy) {
       g_mouse.accum_x += rx;
       g_mouse.accum_y += ry;
     }
+    if (has_wheel) g_mouse.accum_wheel += wheel_delta;
+    if (has_pan) g_mouse.accum_pan += pan_delta;
+    if (has_buttons) g_mouse.buttons = buttons;
     if (have_accel) {
       g_mouse.accel_x_q8 = accel_x_q8;
       g_mouse.accel_y_q8 = accel_y_q8;
@@ -996,6 +1059,23 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 //--------------------------------------------------------------------+
 // Core 0: USB device (native), presents as a HID mouse to the PC
 //--------------------------------------------------------------------+
+
+// The fixed shape every outgoing report to the PC is built in — matches
+// usb_descriptors.c's k_default_hid_report_desc exactly (buttons(8) +
+// x(8,signed) + y(8,signed) + wheel(8,signed) + pan(8,signed), no Report
+// ID). Deliberately identical to mouse_layout_boot_fallback()'s shape, but
+// kept as its own constant: g_layout (parsed per-mouse, above) describes
+// how to *read* whatever the physical mouse actually sends, which no
+// longer has anything to do with what gets *written* out to the PC.
+static const mouse_layout_t g_output_layout = {
+    .has_report_id = false,
+    .buttons = {.present = true, .report_id = 0, .bit_offset = 0,  .bit_size = 8, .is_signed = false},
+    .x       = {.present = true, .report_id = 0, .bit_offset = 8,  .bit_size = 8, .is_signed = true},
+    .y       = {.present = true, .report_id = 0, .bit_offset = 16, .bit_size = 8, .is_signed = true},
+    .wheel   = {.present = true, .report_id = 0, .bit_offset = 24, .bit_size = 8, .is_signed = true},
+    .pan     = {.present = true, .report_id = 0, .bit_offset = 32, .bit_size = 8, .is_signed = true},
+};
+#define OUTPUT_REPORT_LEN 5 // buttons + x + y + wheel + pan, 1 byte each
 
 // Q8.8 fixed-point remainder carried between ticks so a ratio < 1.0x
 // doesn't just truncate every small delta to zero — mirrors carryX/carryY
@@ -1071,60 +1151,44 @@ static void hid_task(void) {
   mouse_state_t local;
   critical_section_enter_blocking(&g_mouse_lock);
   local = g_mouse;
-  // accum_x/y are deltas accumulated since the last tick (see mouse_state_t)
-  // — zero them now that they've been consumed. raw/raw_len/has_xy are
-  // latest-wins snapshots, not accumulators, so they're intentionally left
-  // alone (next report just overwrites them, whether or not this tick
-  // consumed the previous one). accel_*_q8 is likewise latched state.
+  // accum_x/y/wheel/pan are deltas accumulated since the last tick (see
+  // mouse_state_t) — zero them now that they've been consumed. buttons/
+  // has_data/accel_*_q8 are latched state, left alone (next report just
+  // overwrites them, whether or not this tick consumed the previous one).
   g_mouse.accum_x = 0;
   g_mouse.accum_y = 0;
+  g_mouse.accum_wheel = 0;
+  g_mouse.accum_pan = 0;
   g_mouse.pending = false;
   critical_section_exit(&g_mouse_lock);
 
-  bool is_keepalive = false;
-  if (!local.pending || local.raw_len == 0) {
+  if (!local.pending || !local.has_data) {
     // Experimental pinned-rate keepalive (PROTO_CMD_SET_PIN_RATE): nothing
     // new from the physical mouse this tick, but if pinning is on and the
     // configured interval has elapsed since the last send, fall through and
-    // re-relay the last known report anyway. accum_x/accum_y are already 0
-    // (just reset above), so this naturally produces a zero-delta report
-    // through the exact same scale/carry/snap pipeline below — no separate
-    // synthetic-report path needed.
+    // re-send anyway. accum_x/y/wheel/pan are already 0 (just reset above),
+    // so this naturally produces a zero-delta report through the exact same
+    // scale/carry/snap pipeline below — buttons repeat as-is since they're
+    // absolute/held state, correct to repeat unchanged.
     bool keepalive_due = false;
-    if (g_pin_rate_enabled && g_pin_rate_hz > 0 && local.raw_len > 0) {
+    if (g_pin_rate_enabled && g_pin_rate_hz > 0 && local.has_data) {
       uint64_t interval_us = 1000000ULL / g_pin_rate_hz;
       keepalive_due = (time_us_64() - g_last_hid_send_us) >= interval_us;
     }
     if (!keepalive_due) return;
-    is_keepalive = true;
   }
 
-  // Relay the physical mouse's own most recent report verbatim — buttons,
-  // wheel, pan, and anything we don't parse at all are untouched bytes from
-  // the real device. Only the X/Y bit-field(s), when this particular report
-  // carries them, get overwritten below with the transformed delta before
-  // sending — see notes/usb-identity-passthrough.md.
-  uint8_t out_buf[RAW_REPORT_MAX_LEN];
-  memcpy(out_buf, local.raw, local.raw_len);
-  uint8_t report_id = g_layout.has_report_id ? out_buf[0] : 0;
-  uint8_t *payload = g_layout.has_report_id ? out_buf + 1 : out_buf;
-  uint16_t payload_len = g_layout.has_report_id ? (uint16_t)(local.raw_len - 1) : local.raw_len;
+  // Build the fixed-shape report sent to the PC (see g_output_layout in
+  // usb_descriptors.c's k_default_hid_report_desc) — buttons and wheel/pan
+  // deltas go straight in; X/Y additionally run through the sensitivity/
+  // accel/angle transform pipeline below. No report ID, so payload IS the
+  // whole report.
+  uint8_t payload[OUTPUT_REPORT_LEN] = {0};
+  hid_write_field(payload, sizeof(payload), &g_output_layout.buttons, local.buttons);
+  hid_write_field(payload, sizeof(payload), &g_output_layout.wheel, local.accum_wheel);
+  hid_write_field(payload, sizeof(payload), &g_output_layout.pan, local.accum_pan);
 
-  // Wheel/pan are raw relative deltas, not accumulators like X/Y — unlike
-  // accum_x/accum_y, local.raw's wheel/pan bytes are never zeroed after
-  // being consumed (see the "latest-wins snapshot" note above), so a
-  // keepalive re-relaying local.raw verbatim would otherwise repeat
-  // whatever delta the mouse's last real report happened to carry (e.g. a
-  // single scroll click) on every keepalive tick until the next real
-  // report overwrites it — Windows sees a runaway scroll instead of one
-  // click. Zero them explicitly for keepalive sends only; buttons are left
-  // alone since they're absolute/held state, correct to repeat as-is.
-  if (is_keepalive) {
-    if (hid_field_in_report(&g_layout.wheel, report_id)) hid_write_field(payload, payload_len, &g_layout.wheel, 0);
-    if (hid_field_in_report(&g_layout.pan, report_id)) hid_write_field(payload, payload_len, &g_layout.pan, 0);
-  }
-
-  if (local.has_xy) {
+  {
     int32_t out_x, out_y;
     if (!g_active) {
       // Inactive: pure passthrough. Zero the carries so a later Start
@@ -1180,20 +1244,21 @@ static void hid_task(void) {
         }
       }
 
-      out_x = finalize_axis(scaled_x_q8, &g_carry_x_q8, &g_layout.x);
-      out_y = finalize_axis(scaled_y_q8, &g_carry_y_q8, &g_layout.y);
+      out_x = finalize_axis(scaled_x_q8, &g_carry_x_q8, &g_output_layout.x);
+      out_y = finalize_axis(scaled_y_q8, &g_carry_y_q8, &g_output_layout.y);
     }
 
-    hid_write_field(payload, payload_len, &g_layout.x, out_x);
-    hid_write_field(payload, payload_len, &g_layout.y, out_y);
+    hid_write_field(payload, sizeof(payload), &g_output_layout.x, out_x);
+    hid_write_field(payload, sizeof(payload), &g_output_layout.y, out_y);
   }
 
-  bool sent = tud_hid_report(report_id, payload, payload_len);
+  bool sent = tud_hid_report(0, payload, sizeof(payload));
   if (sent) {
     g_last_hid_send_us = time_us_64();
     rate_counter_tick(&g_device_rate, &g_device_poll_hz);
   }
-  dbg_printf("[send] rid=%u len=%u xy=%d sent=%d\r\n", report_id, payload_len, local.has_xy, sent);
+  dbg_printf("[send] btn=%02x x=%d y=%d wheel=%d pan=%d sent=%d\r\n", payload[0], (int8_t)payload[1],
+             (int8_t)payload[2], (int8_t)payload[3], (int8_t)payload[4], sent);
 }
 
 static void led_task(void) {
@@ -1265,32 +1330,21 @@ int main(void) {
   gpio_init(PICO_DEFAULT_LED_PIN);
   gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
 
-  sleep_ms(10);
-
   multicore_reset_core1();
   multicore_launch_core1(core1_main);
 
-  // dcd_init() (inside tud_init()) asserts the pull-up immediately, which
-  // would let the PC enumerate against the default boot-mouse HID report
-  // descriptor before core1 has had any chance to mount a physical mouse and
-  // clone its real (possibly larger/differently-shaped) one in via
-  // usbd_set_hid_report_descriptor(). Windows caches whatever descriptor
-  // shape it reads at enumeration time and does not re-read it just because
-  // the config descriptor's bytes changed later — a patch that lands after
-  // the PC has already enumerated has no effect on how it's interpreting the
-  // reports that follow, so raw-relayed reports built for the real mouse's
-  // shape would land at the wrong byte offsets under the PC's stale boot-
-  // mouse assumption. So: drop the pull-up right back down and hold off
-  // connecting until either the report descriptor clone has been attempted
-  // (g_report_desc_captured, set synchronously inside tuh_hid_mount_cb() from
-  // data already passed into that callback — not a blocking transfer, unlike
-  // the identity-string fetches this used to also wait on) or a 2s timeout
-  // elapses, so a PC with no mouse ever attached still gets a working
-  // (default boot-mouse-shaped) device instead of hanging forever.
+  // Give core1 time to bring up the PIO-USB host stack.
+  sleep_ms(250);
+
+  // tud_init(0) asserts the D+ pull-up itself, so the PC enumerates
+  // against the fixed descriptor in usb_descriptors.c immediately — a PC
+  // with no mouse attached at all still gets a working device right away.
+  // See g_reconnect_needed above for the one-time refresh once a physical
+  // mouse actually mounts.
   tud_init(0);
-  tud_disconnect();
-  bool connected = false;
-  uint32_t boot_ms = to_ms_since_boot(get_absolute_time());
+
+  bool reconnecting = false;
+  uint32_t reconnect_due_ms = 0;
 
   while (true) {
     tud_task();
@@ -1299,10 +1353,15 @@ int main(void) {
     led_task();
     telemetry_task();
 
-    if (!connected &&
-        (g_report_desc_captured || to_ms_since_boot(get_absolute_time()) - boot_ms >= 2000)) {
+    if (g_reconnect_needed && !reconnecting) {
+      g_reconnect_needed = false;
+      reconnecting = true;
+      reconnect_due_ms = to_ms_since_boot(get_absolute_time()) + 100;
+      if (tud_mounted()) tud_disconnect();
+    }
+    if (reconnecting && to_ms_since_boot(get_absolute_time()) >= reconnect_due_ms) {
+      reconnecting = false;
       tud_connect();
-      connected = true;
     }
   }
 }

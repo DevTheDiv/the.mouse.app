@@ -15,7 +15,7 @@
 // fetch from the mouse with no timeout, which could leave the device never
 // enumerating to the PC at all if that fetch stalled).
 #define USB_VID 0xCafe
-#define USB_PID 0x4004
+#define USB_PID 0x4005
 #define USB_BCD 0x0200
 
 static tusb_desc_device_t desc_device = {
@@ -40,20 +40,25 @@ static tusb_desc_device_t desc_device = {
 uint8_t const *tud_descriptor_device_cb(void) { return (uint8_t const *)&desc_device; }
 
 //--------------------------------------------------------------------+
-// HID Report Descriptor — default is the boot-mouse layout (no report ID,
-// buttons+x+y+wheel+pan as 8-bit fields); usbd_set_hid_report_descriptor()
-// below can replace it with a real mouse's own, verbatim.
+// HID Report Descriptor — fixed boot-mouse layout (no report ID,
+// buttons+x+y+wheel+pan as 8-bit fields). The *bytes* never change for the
+// device's whole lifetime — we used to clone each physical mouse's own
+// report descriptor onto the device side verbatim, so the PC would see
+// exactly the hardware plugged in; that left the PC's driver stack
+// negotiating against a moving target. Now every physical mouse's own
+// report shape gets translated into this one fixed, generic shape instead
+// (see main.c's g_layout vs g_output_layout) — the PC is never told about
+// anything but this. main.c does still re-enumerate (disconnect/reconnect)
+// once a physical mouse first mounts, to redo the PC's negotiation with an
+// actual mouse behind it rather than the blind one from boot — but it's
+// the same descriptor bytes both times, just a fresh negotiation of them.
 //--------------------------------------------------------------------+
 
-#define HID_REPORT_DESC_MAX_LEN 512
-
 static const uint8_t k_default_hid_report_desc[] = {TUD_HID_REPORT_DESC_MOUSE()};
-static uint8_t g_hid_report_desc[HID_REPORT_DESC_MAX_LEN] = {TUD_HID_REPORT_DESC_MOUSE()};
-static uint16_t g_hid_report_desc_len = sizeof(k_default_hid_report_desc);
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance) {
   (void)instance;
-  return g_hid_report_desc;
+  return k_default_hid_report_desc;
 }
 
 //--------------------------------------------------------------------+
@@ -74,21 +79,11 @@ enum {
 #define EPNUM_CDC_OUT    0x02
 #define EPNUM_CDC_IN     0x83
 
-// TUD_HID_DESCRIPTOR expands to: interface descriptor (9 bytes) + HID class
-// descriptor (bLength, bDescriptorType, bcdHID(2), bCountryCode,
-// bNumDescriptors, bDescriptorType, wDescriptorLength(2) = 9 bytes) +
-// endpoint descriptor. wDescriptorLength sits 7 bytes into that HID class
-// descriptor, which itself starts right after TUD_CONFIG_DESCRIPTOR's 9
-// bytes and the HID interface descriptor's own 9 bytes — patched at runtime
-// by usbd_set_hid_report_descriptor() below whenever the report descriptor's
-// actual length changes.
-#define HID_REPORT_LEN_OFFSET (TUD_CONFIG_DESC_LEN + 9 + 7)
-
-static uint8_t desc_configuration[] = {
+static const uint8_t desc_configuration[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
 
-    // boot-mouse compatible: itf_protocol = HID_ITF_PROTOCOL_MOUSE
-    TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_MOUSE, sizeof(k_default_hid_report_desc), EPNUM_HID,
+    // full report protocol: itf_protocol = HID_ITF_PROTOCOL_NONE (no boot mouse clamp)
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE, sizeof(k_default_hid_report_desc), EPNUM_HID,
                         CFG_TUD_HID_EP_BUFSIZE, 1),
 
     // debug console
@@ -97,19 +92,6 @@ static uint8_t desc_configuration[] = {
 uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
   (void)index;
   return desc_configuration;
-}
-
-static void patch_hid_report_desc_len(uint16_t len) {
-  desc_configuration[HID_REPORT_LEN_OFFSET] = (uint8_t)(len & 0xFF);
-  desc_configuration[HID_REPORT_LEN_OFFSET + 1] = (uint8_t)(len >> 8);
-}
-
-bool usbd_set_hid_report_descriptor(const uint8_t *desc, uint16_t len) {
-  if (!desc || len == 0 || len > HID_REPORT_DESC_MAX_LEN) return false;
-  memcpy(g_hid_report_desc, desc, len);
-  g_hid_report_desc_len = len;
-  patch_hid_report_desc_len(len);
-  return true;
 }
 
 //--------------------------------------------------------------------+
