@@ -49,11 +49,9 @@ extern "C" {
 
 #define CFG_TUD_HID 1
 
-// Sized to match CFG_TUH_HID_EPIN_BUFSIZE (the host-side report buffer) —
-// device-side reports are now the real mouse's own report bytes relayed
-// through (see usbd_set_hid_report_descriptor()), not just the small fixed
-// boot-mouse shape, so this needs to hold whatever the largest real report
-// is, plus one byte for a prepended report ID.
+// Device-side reports are always the fixed 5-byte boot-mouse shape now
+// (see main.c's g_output_layout) — 64 is generous headroom, not a sizing
+// requirement driven by the real mouse's own (possibly larger) report.
 #define CFG_TUD_HID_EP_BUFSIZE 64
 
 // CDC (virtual serial) — debug console only, temporary while bringing up
